@@ -22,7 +22,7 @@ const ACT_GROUPS = ["Junior coaching","Senior coaching","Programmes","Umpiring",
 
 const S = {sb:null,user:null,me:null,settings:{},claims:[],people:{},names:{},banks:{},myBank:null,viewAsCoach:false,
   tab:null,draft:null,authView:"signin",authMsg:"",recovery:false,lastSubmitted:null,decideOpen:null,confirmDelete:null,alloc:{},
-  exFilter:"ready",ex:{month:"",entity:"",area:"",q:""},payMonth:"",confirmRun:false,editingDetails:false,channel:null,loaded:false};
+  exFilter:"ready",ex:{month:"",entity:"",area:"",q:""},apView:"todo",ap:{month:"",section:"",status:"",q:""},payMonth:"",confirmRun:false,editingDetails:false,channel:null,loaded:false};
 
 /* ---------- helpers ---------- */
 const $ = s => document.querySelector(s);
@@ -189,7 +189,7 @@ async function openFile(path){
 function tabsList(){
   if (!S.me || !S.me.active) return [];
   const t = [{id:"new",l:"New claim"},{id:"mine",l:"My claims"}];
-  if (isApproverAny()) t.push({id:"approve",l:"To approve",n:toApprove().length});
+  if (isApproverAny()) t.push({id:"approve",l:"Approvals",n:toApprove().length});
   if (isBookkeeper() || isAdmin()) t.push({id:"expenses",l:"Expenses",n:readyToProcess().length});
   if (canPayroll()) t.push({id:"payroll",l:"Payroll"});
   if (isAdmin()){ t.push({id:"people",l:"People",n:pendingPeople().length}); t.push({id:"settings",l:"Settings"}); }
@@ -672,7 +672,11 @@ function viewApprove(){
   const caps = myCaptain().map(sectionLabel).filter(Boolean);
   const role = [isDoH() ? "As Director of Hockey you approve timesheets for every section." : caps.length ? `You approve timesheets for ${caps.join(", ")}.` : "", isFinance() ? "As finance you approve expense claims and choose the budget line for each item." : ""].filter(Boolean).join(" ");
   const ownWaiting = S.claims.filter(c => c.claimant === S.me.id && c.status === "pending").length;
-  let h = `<div><h2>To approve</h2><p class="lede">${esc(role)} Nobody can approve their own claim.</p></div>`;
+  const canTs = isDoH() || myCaptain().length > 0, views = [["todo", `Waiting for me (${list.length})`]].concat(canTs ? [["ts", "All timesheets"]] : [], isFinance() ? [["ex", "All expense claims"]] : []);
+  if (!views.some(v => v[0] === S.apView)) S.apView = "todo";
+  let h = `<div><h2>Approvals</h2><p class="lede">${esc(role)} Nobody can approve their own claim.</p></div>
+    ${views.length > 1 ? `<div class="seg" role="group" aria-label="Show">${views.map(([k, l]) => `<button data-act="apview" data-v="${k}" aria-pressed="${S.apView === k}">${esc(l)}</button>`).join("")}</div>` : ""}`;
+  if (S.apView !== "todo") return h + viewApproveAll(S.apView);
   if (!list.length) h += `<div class="empty">Nothing waiting for you. You'll get an email when something needs your approval.</div>`;
   if (ts.length) h += `<h3>Timesheets (${ts.length})</h3><div class="claims">${ts.map(c => claimCard(c, decideBox(c), true)).join("")}</div>`;
   if (ex.length) h += `<h3>Expense claims (${ex.length})</h3><div class="claims">${ex.map(c => claimCard(c, decideBox(c), true)).join("")}</div>`;
@@ -682,6 +686,45 @@ function viewApprove(){
     return `<tr><td>${esc(c.ref)}</td><td>${esc(personName(c.claimant))}</td><td>${c.type === "timesheet" ? "Timesheet" : "Expense · " + esc(c.entity)}</td><td>${c.returned_by === S.me.id ? "Returned " + fmtDate(c.returned_at) : "Approved " + fmtDate(c.first_approved_at)}</td><td><span class="pill ${s.cls}">${esc(s.label)}</span></td><td class="num">${gbp(c.total)}</td></tr>`;
   }).join("")}</tbody></table></div></div>`;
   return h;
+}
+/* Everything an approver may see, whoever approved it: timesheets for their sections
+   (all sections for the Director of Hockey), and all expense claims for finance. */
+function apSet(kind){
+  return S.claims.filter(c => c.status !== "withdrawn" && (kind === "ts"
+    ? c.type === "timesheet" && (isDoH() || myCaptain().includes(c.section))
+    : c.type === "expense" && isFinance()));
+}
+function apFiltered(kind){
+  const F = S.ap, q = (F.q || "").trim().toLowerCase();
+  return apSet(kind).filter(c => (!F.month || (kind === "ts" ? c.work_month : isoDay(c.submitted_at).slice(0, 7)) === F.month)
+    && (kind !== "ts" || !F.section || c.section === F.section) && (!F.status || c.status === F.status)
+    && (!q || [personName(c.claimant), c.ref, c.description, c.team, c.section_label].join(" ").toLowerCase().includes(q)))
+    .sort((a, b) => String(b.submitted_at).localeCompare(String(a.submitted_at)));
+}
+function viewApproveAll(kind){
+  const F = S.ap, all = apSet(kind), list = apFiltered(kind), ts = kind === "ts";
+  const months = [...new Set(all.map(c => ts ? c.work_month : isoDay(c.submitted_at).slice(0, 7)).filter(Boolean))].sort().reverse();
+  const secs = sections().filter(x => isDoH() || myCaptain().includes(x.key));
+  const sel = (k, label, opts) => `<label>${label}<select data-ap-k="${k}"><option value="">All</option>${opts.map(([v, l]) => `<option value="${esc(v)}" ${F[k] === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label>`;
+  const stOpts = ["pending","approved","processed","returned"].map(k => [k, (STATUS[ts ? "timesheet" : "expense"][k] || [k])[0]]);
+  let h = `<p class="sub" style="margin:0">${ts ? (isDoH() ? "Every timesheet, whoever approved it." : `Every timesheet for ${esc(myCaptain().map(sectionLabel).join(", "))}, whoever approved it.`) : "Every expense claim, whoever approved it."} Approved claims can't be changed here.</p>
+    <section class="panel bkfilters" style="padding:14px"><div class="bkgrid">
+      ${sel("month", ts ? "Month worked" : "Submitted in", months.map(m => [m, monthName(m)]))}
+      ${ts && secs.length > 1 ? sel("section", "Section", secs.map(x => [x.key, x.label])) : ""}
+      ${sel("status", "Status", stOpts)}
+      <label>Search<input data-ap-k="q" id="ap-q" type="search" value="${esc(F.q || "")}" placeholder="Name or ref"></label>
+    </div></section>`;
+  if (!list.length) return h + `<div class="empty">No ${ts ? "timesheets" : "expense claims"} match.</div>`;
+  const tot = list.reduce((t, c) => t + num(c.total), 0), hrs = list.reduce((t, c) => t + num(c.hours), 0);
+  h += `<div class="totals" style="justify-content:flex-start"><div style="align-items:flex-start"><small>${ts ? "Timesheets" : "Claims"}</small><strong>${list.length}</strong></div>${ts ? `<div style="align-items:flex-start"><small>Hours</small><strong>${fmtH(hrs)}</strong></div>` : ""}<div style="align-items:flex-start"><small>Total</small><strong>${gbp(tot)}</strong></div></div>`;
+  return h + `<div class="claims">${list.map(c => claimCard(c, canApprove(c) ? decideBox(c) : "", false)).join("")}</div>`;
+}
+function onApField(e){
+  const t = e.target; if (!t.dataset || !t.dataset.apK) return false;
+  S.ap[t.dataset.apK] = t.value;
+  if (t.dataset.apK === "q"){ if (e.type !== "input") return true; const pos = t.selectionStart; render(); const n = $("#ap-q"); if (n){ n.focus(); try { n.setSelectionRange(pos, pos); } catch (x) {} } }
+  else if (e.type === "change") render();
+  return true;
 }
 function decideBox(c){
   if (S.decideOpen === c.id) return `<div class="decide"><label>Reason for returning <span class="hint">The claimant sees this and can fix and resubmit.</span><textarea id="rejNote-${esc(c.id)}"></textarea></label><div class="row end"><button class="btn" data-act="reject-cancel">Cancel</button><button class="btn danger" data-act="reject-yes" data-id="${esc(c.id)}">Return</button></div></div>`;
@@ -933,13 +976,13 @@ async function generatePayroll(){
   ws.getColumn(1).width = 24; ws.getColumn(2).width = 18; ws.getColumn(3).width = 9; ws.getColumn(4).width = 9; ws.getColumn(5).width = 11; ws.getColumn(6).width = 9; ws.getColumn(7).width = 11; ws.getColumn(8).width = 34; ws.getColumn(9).width = 11;
   for (let k = H0 + 1; k <= HL + 1; k++) ws.getColumn(k).width = 10.5; ws.getColumn(CC + 1).width = 50;
   const s2 = wb.addWorksheet("Sessions", {views: [{state: "frozen", ySplit: 1}]});
-  s2.addRow(["Name", "Ref", "Date", "Timesheet heading", "Comment", "Hours", "Rate £/hr", "Rate changed from", "Amount £", "Month worked", "Late", "Submitted", "Approved by", "Approved on", "Section"]).font = {bold: true};
+  s2.addRow(["Name", "Ref", "Date", "Timesheet heading", "Comment", "Hours", "Rate £/hr", "Amount £", "Month worked", "Late", "Submitted", "Approved by", "Approved on", "Section"]).font = {bold: true};
   for (const c of R.run.slice().sort((a, b) => personName(a.claimant).localeCompare(personName(b.claimant)) || String(a.ref).localeCompare(String(b.ref))))
     for (const l of (c.lines || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date))))
-      s2.addRow([personName(c.claimant), c.ref, l.date, actLabel(l), l.session, num(l.hours), num(l.rate), l.original_rate != null ? num(l.original_rate) : "", num(l.amount), monthName(c.work_month), c.late ? "Yes" : "", isoDay(c.submitted_at), personName(c.first_approver), isoDay(c.first_approved_at), c.section_label || sectionLabel(c.section)]);
-  [24, 10, 11, 30, 34, 7, 9, 11, 10, 14, 6, 11, 18, 11, 22].forEach((w, i) => s2.getColumn(i + 1).width = w);
-  s2.getColumn(7).numFmt = "0.00"; s2.getColumn(8).numFmt = "0.00"; s2.getColumn(9).numFmt = "0.00";
-  s2.autoFilter = {from: {row: 1, column: 1}, to: {row: 1, column: 15}};
+      s2.addRow([personName(c.claimant), c.ref, l.date, actLabel(l), l.session, num(l.hours), num(l.rate), num(l.amount), monthName(c.work_month), c.late ? "Yes" : "", isoDay(c.submitted_at), personName(c.first_approver), isoDay(c.first_approved_at), c.section_label || sectionLabel(c.section)]);
+  [24, 10, 11, 30, 34, 7, 9, 10, 14, 6, 11, 18, 11, 22].forEach((w, i) => s2.getColumn(i + 1).width = w);
+  s2.getColumn(7).numFmt = "0.00"; s2.getColumn(8).numFmt = "0.00";
+  s2.autoFilter = {from: {row: 1, column: 1}, to: {row: 1, column: 14}};
   const buf = await wb.xlsx.writeBuffer();
   await saveFile(`RHC payroll ${monthName(M)}.xlsx`, new Blob([buf], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
 }
@@ -1216,6 +1259,7 @@ document.addEventListener("click", async e => {
       S.decideOpen = null; rpc("return_claim", {p_claim_id:id, p_reason:note}, "Returned. They've been emailed."); break; }
     case "processed": { b.disabled = true; const inp = $("#payRef-" + CSS.escape(id)); rpc("mark_processed", {p_claim_id:id, p_payment_ref: inp ? inp.value.trim() : ""}, "Marked as processed. The claimant has been emailed."); break; }
     case "ex": S.exFilter = b.dataset.f; render(); break;
+    case "apview": S.apView = b.dataset.v; render(); break;
     case "export-ex": exportExpenses(); break;
     case "gen-payroll": b.disabled = true; b.textContent = "Generating…"; try { await generatePayroll(); } catch (err) { toast("The spreadsheet couldn't be made: " + errText(err)); } b.disabled = false; b.textContent = "Generate payroll (Excel)"; break;
     case "run-confirm": S.confirmRun = true; render(); break;
@@ -1260,7 +1304,7 @@ function onPayBy(e){
 }
 function onField(e){
   const t = e.target;
-  if (onAlloc(e) || onRate(e) || onPayBy(e) || onExField(e)) return;
+  if (onAlloc(e) || onRate(e) || onPayBy(e) || onExField(e) || onApField(e)) return;
   if (t.id === "payMonth"){ if (e.type === "change"){ S.payMonth = t.value; S.confirmRun = false; render(); } return; }
   if (t.dataset && t.dataset.blI != null){ const row = blDraft()[+t.dataset.blI]; if (!row) return; const k = t.dataset.blK;
     if (k.startsWith("area:")){ const a = k.slice(5), cur = lineAreas(row).filter(z => z !== a); row.areas = t.checked ? cur.concat([a]) : cur; } else row[k] = t.type === "checkbox" ? t.checked : t.value; return; }
