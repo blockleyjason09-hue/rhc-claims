@@ -17,7 +17,7 @@ const STATUS = {
   timesheet: {pending: ["Awaiting approval", "pending"], approved: ["Approved · ready for payroll", "approved"], processed: ["In payroll", "processed"], returned: ["Returned", "returned"], withdrawn: ["Withdrawn", "withdrawn"]},
   expense: {pending: ["Awaiting finance approval", "pending"], approved: ["With bookkeeper", "approved"], processed: ["Processed", "processed"], returned: ["Returned", "returned"], withdrawn: ["Withdrawn", "withdrawn"]}
 };
-const st = c => { const x = (STATUS[c.type] || STATUS.expense)[c.status] || ["", "pending"]; return {label: x[0], cls: x[1]}; };
+const st = c => { const x = (STATUS[c.type] || STATUS.expense)[c.status] || ["", "pending"]; return {label: c.status === "pending" && chairClaim(c) ? "Awaiting Treasurer approval" : x[0], cls: x[1]}; };
 const ACT_GROUPS = ["Junior coaching","Senior coaching","Programmes","Umpiring","Schools","Club duties"];
 
 const S = {sb:null,user:null,me:null,settings:{},claims:[],people:{},names:{},banks:{},myBank:null,viewAsCoach:false,
@@ -69,20 +69,20 @@ const pence = v => `${r2(num(v) * 100)}p`;
 function myBases(){ const m = S.me || {}; return m.contract_mileage ? ["contract","chair"] : [...(m.is_first_xi ? ["first_xi"] : []), "coaching", "chair"]; }
 function basisRule(b){
   const m = S.me || {};
-  if (b === "first_xi") return `Away matches only, with at least ${minPlayers()} players in the car. ${pence(mileRate())} a mile for the shorter of the round trip from the Club or from where you set off.`;
+  if (b === "first_xi") return `Away matches only, with at least ${minPlayers()} players in the car. ${pence(mileRate())} a mile for the full round trip; the ${freeMiles()}-mile rule doesn't apply.`;
   if (b === "chair") return `Any other journey, only if the Chair agreed it before you drove. ${pence(mileRate())} for every mile.`;
   if (b === "contract") return `As set out in your contract: ${pence(m.contract_mileage_rate)} a mile${num(m.contract_free_miles) ? `; the first ${num(m.contract_free_miles)} miles of each journey aren't claimable` : ""}.`;
   return `Coaching you did away from Reading Hockey Club. ${pence(mileRate())} a mile; the first ${freeMiles()} miles of each journey aren't claimable (a return trip counts as one journey).`;
 }
 function mileCalc(l){
   const b = l.basis || "coaching", me = S.me || {};
-  if (b === "first_xi"){ const a = num(l.rt_club), o = num(l.rt_origin), m = a && o ? Math.min(a, o) : (a || o); return {m, ch: m, rate: mileRate(), amt: r2(m * mileRate())}; }
+  if (b === "first_xi"){ const m = num(l.miles); return {m, ch: m, rate: mileRate(), amt: r2(m * mileRate())}; }
   const m = num(l.miles) * (l.ret ? 2 : 1);
   if (b === "chair") return {m, ch: m, rate: mileRate(), amt: r2(m * mileRate())};
   if (b === "contract"){ const r = num(me.contract_mileage_rate), ch = Math.max(0, m - num(me.contract_free_miles)); return {m, ch, rate: r, amt: r2(ch * r)}; }
   const ch = Math.max(0, m - freeMiles()); return {m, ch, rate: mileRate(), amt: r2(ch * mileRate())};
 }
-const mileText = l => l.basis === "first_xi" ? `Mileage, 1st XI away match: ${l.purpose || ""} (${num(l.players)} players; round trip ${num(l.rt_club)} mi from Club, ${num(l.rt_origin)} mi from start)`
+const mileText = l => l.basis === "first_xi" ? `Mileage, 1st XI away match: ${l.purpose || ""} (${num(l.players)} players; ${l.rt_club != null && l.round_trip == null ? `round trip ${num(l.rt_club)} mi from Club, ${num(l.rt_origin)} mi from start` : `full round trip ${num(l.round_trip != null ? l.round_trip : l.claimable_miles)} mi`})`
   : `Mileage, ${({coaching:"coaching away from RHC", chair:"agreed in advance with the Chair", contract:"under contract"})[l.basis || "coaching"] || ""}: ${l.from || ""} to ${l.to || ""}${l.ret ? " and back" : ""}${l.purpose ? " – " + l.purpose : ""}${l.basis === "chair" && l.chair_date ? ` (agreed ${fmtDate(l.chair_date)})` : ""}`;
 const exLineText = l => isMile(l) ? `${mileText(l)}: ${num(l.claimable_miles)} mi at ${pence(l.rate)}` : l.item;
 const needsReceipt = d => d.lines.some(l => !isMile(l));
@@ -117,14 +117,17 @@ const isDoH = () => !coachView() && !!(S.me && S.me.is_dofh);
 const isFinance = () => !coachView() && !!(S.me && S.me.is_finance);
 const isBookkeeper = () => !coachView() && !!(S.me && S.me.is_bookkeeper);
 const isAdmin = () => !coachView() && !!(S.me && S.me.is_admin);
-const isApproverAny = () => myCaptain().length > 0 || isDoH() || isFinance();
+const isTreasurer = () => !coachView() && !!(S.me && S.me.is_treasurer);
+const chairClaim = c => !!(S.people[c.claimant] && S.people[c.claimant].is_chair);
+const isApproverAny = () => myCaptain().length > 0 || isDoH() || isFinance() || isTreasurer();
 const canPayroll = () => isBookkeeper() || isDoH() || isAdmin();
 function canApprove(c){
   if (c.status !== "pending" || c.claimant === S.me.id) return false;
+  if (chairClaim(c)) return isTreasurer(); // the Chair's claims are approved by the Treasurer only
   return c.type === "timesheet" ? (isDoH() || myCaptain().includes(c.section)) : isFinance();
 }
 const canReturn = canApprove;
-function myRoles(){ const r = ["Coach"]; if (myCaptain().length) r.push("Captain"); if (isDoH()) r.push("Director of Hockey"); if (isFinance()) r.push("Finance"); if (isBookkeeper()) r.push("Bookkeeper"); if (isAdmin()) r.push("Admin"); return r; }
+function myRoles(){ const r = ["Coach"]; if (myCaptain().length) r.push("Captain"); if (isDoH()) r.push("Director of Hockey"); if (isFinance()) r.push("Finance"); if (isTreasurer()) r.push("Treasurer"); if (isBookkeeper()) r.push("Bookkeeper"); if (isAdmin()) r.push("Admin"); return r; }
 const toApprove = () => S.claims.filter(canApprove);
 const readyToProcess = () => S.claims.filter(c => c.type === "expense" && c.status === "approved");
 const pendingPeople = () => Object.values(S.people).filter(p => !p.active);
@@ -477,8 +480,7 @@ function journeyCard(l, i, d){
       ${f("date", "Date", `type="date" max="${today()}"`)}
       ${b === "first_xi" ? `${f("purpose", "Away match", 'placeholder="e.g. Women\'s 1s v Bath"')}
         ${f("players", "Players in the car", `${num_} max="9"`, "including you")}
-        ${f("rt_club", "Round trip from the Club", num_, "miles")}
-        ${f("rt_origin", "Round trip from where you set off", num_, "miles")}`
+        ${f("miles", "Round trip", num_, "miles there and back")}`
       : `${f("from", "From", 'placeholder="e.g. Reading"')}${f("to", "To", 'placeholder="e.g. Swindon"')}
         ${f("purpose", b === "coaching" ? "Coaching session" : "Purpose", 'placeholder="e.g. County U14 trials"')}
         ${f("miles", "Miles one way", num_)}
@@ -538,7 +540,7 @@ function validate(d){
     d.lines.forEach(l => { if (!blank(l.date) && l.date > today()) errs.push(`${isMile(l) ? "Journey" : "Item"} dates can't be in the future.`); });
     d.lines.forEach(l => { if (isMile(l)){ const n = `Journey ${++nj}`, b = l.basis || "coaching"; if (blank(l.date)) errs.push(`${n}: add the date.`);
         if (!myBases().includes(b)) errs.push(`${n}: choose a reason for the journey.`);
-        if (b === "first_xi"){ if (blank(l.purpose)) errs.push(`${n}: say which away match.`); if (num(l.players) < minPlayers()) errs.push(`${n}: 1st XI mileage needs at least ${minPlayers()} players in the car.`); if (num(l.rt_club) <= 0 || num(l.rt_origin) <= 0) errs.push(`${n}: add both round-trip distances.`); }
+        if (b === "first_xi"){ if (blank(l.purpose)) errs.push(`${n}: say which away match.`); if (num(l.players) < minPlayers()) errs.push(`${n}: 1st XI mileage needs at least ${minPlayers()} players in the car.`); if (num(l.miles) <= 0) errs.push(`${n}: add the round-trip distances.`); }
         else { if (blank(l.from) || blank(l.to)) errs.push(`${n}: add where you drove from and to.`); if (blank(l.purpose)) errs.push(`${n}: add the purpose.`); if (num(l.miles) <= 0) errs.push(`${n}: add the miles.`); }
         if (b === "chair"){ if (!l.chair_ok) errs.push(`${n}: tick to confirm the Chair agreed it in advance.`); if (blank(l.chair_date) || (!blank(l.date) && l.chair_date > l.date)) errs.push(`${n}: add the date the Chair agreed it, on or before the journey.`); } }
       else { const n = `Item ${++ni}`; if (blank(l.date)) errs.push(`${n}: add the date.`); if (blank(l.item)) errs.push(`${n}: say what was bought.`); if (num(l.amount) <= 0) errs.push(`${n}: add the amount.`); } });
@@ -572,7 +574,7 @@ async function submitDraft(){
 }
 function mileagePayload(l){
   const b = l.basis || "coaching", o = {kind:"mileage", basis:b, date:l.date, purpose:String(l.purpose || "").trim()};
-  if (b === "first_xi") return Object.assign(o, {players:num(l.players), rt_club:num(l.rt_club), rt_origin:num(l.rt_origin)});
+  if (b === "first_xi") return Object.assign(o, {players:num(l.players), miles:num(l.miles)});
   Object.assign(o, {from:String(l.from || "").trim(), to:String(l.to || "").trim(), miles:num(l.miles), ret:!!l.ret});
   if (b === "chair") Object.assign(o, {chair_ok:!!l.chair_ok, chair_date:l.chair_date || ""});
   return o;
@@ -593,11 +595,11 @@ function stepsHtml(c){
   const done = (who, at) => who ? personName(who) + ", " + fmtDate(at) : "";
   const steps = c.type === "timesheet" ? [
     ["Submitted", true, fmtDate(c.submitted_at)],
-    ["Approved · captain or DoH", !!c.first_approver, done(c.first_approver, c.first_approved_at)],
+    [chairClaim(c) ? "Approved · Treasurer" : "Approved · captain or DoH", !!c.first_approver, done(c.first_approver, c.first_approved_at)],
     [`Payroll · ${monthShort(c.payroll_month)}`, c.status === "processed", c.status === "processed" ? "Processed in the " + monthName(c.payroll_run || c.payroll_month) + " payroll" : (c.status === "approved" ? "Waiting for the payroll run" : "")]
   ] : [
     ["Submitted", true, fmtDate(c.submitted_at)],
-    ["Approved · finance", !!c.first_approver, done(c.first_approver, c.first_approved_at)],
+    [chairClaim(c) ? "Approved · Treasurer" : "Approved · finance", !!c.first_approver, done(c.first_approver, c.first_approved_at)],
     ["Processed", c.status === "processed", c.status === "processed" ? fmtDate(c.processed_at) : (c.status === "approved" ? "With bookkeeper" : "")]
   ];
   const next = c.status === "returned" ? -1 : steps.findIndex(x => !x[1]);
@@ -616,7 +618,7 @@ function claimDetail(c, open){
     body = (items.length ? `<div class="tablebox"><table><thead><tr><th>Date</th><th>Item</th><th>Supplier</th><th class="num">Amount</th>${coded ? "<th>Charged to</th>" : ""}</tr></thead>
       <tbody>${items.map(l => `<tr><td>${fmtDate(l.date)}</td><td>${esc(l.item)}</td><td>${esc(l.supplier)}</td><td class="num">${gbp(l.amount)}</td>${coded ? `<td>${esc(chargeText(l))}</td>` : ""}</tr>`).join("")}</tbody></table></div>` : "")
       + (jn.length ? `<div class="tablebox"><table><thead><tr><th>Date</th><th>Reason</th><th>Journey</th><th class="num">Miles</th><th class="num">Claimable</th><th class="num">Amount</th>${coded ? "<th>Charged to</th>" : ""}</tr></thead>
-      <tbody>${jn.map(l => `<tr><td>${fmtDate(l.date)}</td><td>${esc(BASIS[l.basis || "coaching"])}${l.basis === "chair" && l.chair_date ? `<div class="sub">agreed ${fmtDate(l.chair_date)}</div>` : ""}</td><td>${l.basis === "first_xi" ? `${esc(l.purpose)}<div class="sub">${esc(num(l.players))} players · round trip ${esc(num(l.rt_club))} mi from Club, ${esc(num(l.rt_origin))} mi from start</div>` : `${esc(l.from)} to ${esc(l.to)}${l.ret ? " and back" : ""}<div class="sub">${esc(l.purpose)}</div>`}</td><td class="num">${esc(l.total_miles)}</td><td class="num">${esc(l.claimable_miles)} @ ${pence(l.rate)}</td><td class="num">${gbp(l.amount)}</td>${coded ? `<td>${esc(chargeText(l))}</td>` : ""}</tr>`).join("")}</tbody></table></div>` : "") + `
+      <tbody>${jn.map(l => `<tr><td>${fmtDate(l.date)}</td><td>${esc(BASIS[l.basis || "coaching"])}${l.basis === "chair" && l.chair_date ? `<div class="sub">agreed ${fmtDate(l.chair_date)}</div>` : ""}</td><td>${l.basis === "first_xi" ? `${esc(l.purpose)}<div class="sub">${esc(num(l.players))} players · ${l.rt_club != null && l.round_trip == null ? `round trip ${esc(num(l.rt_club))} mi from Club, ${esc(num(l.rt_origin))} mi from start` : "full round trip"}</div>` : `${esc(l.from)} to ${esc(l.to)}${l.ret ? " and back" : ""}<div class="sub">${esc(l.purpose)}</div>`}</td><td class="num">${esc(l.total_miles)}</td><td class="num">${esc(l.claimable_miles)} @ ${pence(l.rate)}</td><td class="num">${gbp(l.amount)}</td>${coded ? `<td>${esc(chargeText(l))}</td>` : ""}</tr>`).join("")}</tbody></table></div>` : "") + `
       ${c.attachments && c.attachments.length ? `<div class="files">${filesHtml(c.attachments, false)}</div>` : ""}`;
   }
   return `<details ${open ? "open" : ""}><summary>${c.type === "timesheet" ? "Sessions" : "Claim details"}</summary><div style="display:flex;flex-direction:column;gap:10px">${c.description ? `<p style="margin:0">${esc(c.description)}</p>` : ""}${body}</div></details>`;
@@ -670,7 +672,7 @@ function viewApprove(){
   const list = toApprove(), ts = list.filter(c => c.type === "timesheet"), ex = list.filter(c => c.type === "expense");
   const decided = S.claims.filter(c => c.first_approver === S.me.id || c.returned_by === S.me.id).slice(0, 15);
   const caps = myCaptain().map(sectionLabel).filter(Boolean);
-  const role = [isDoH() ? "As Director of Hockey you approve timesheets for every section." : caps.length ? `You approve timesheets for ${caps.join(", ")}.` : "", isFinance() ? "As finance you approve expense claims and choose the budget line for each item." : ""].filter(Boolean).join(" ");
+  const role = [isDoH() ? "As Director of Hockey you approve timesheets for every section." : caps.length ? `You approve timesheets for ${caps.join(", ")}.` : "", isFinance() ? "As finance you approve expense claims and choose the budget line for each item." : "", isTreasurer() ? "As Treasurer you approve every claim from the Chair." : ""].filter(Boolean).join(" ");
   const ownWaiting = S.claims.filter(c => c.claimant === S.me.id && c.status === "pending").length;
   const canTs = isDoH() || myCaptain().length > 0, views = [["todo", `Waiting for me (${list.length})`]].concat(canTs ? [["ts", "All timesheets"]] : [], isFinance() ? [["ex", "All expense claims"]] : []);
   if (!views.some(v => v[0] === S.apView)) S.apView = "todo";
@@ -997,6 +999,8 @@ function viewPeople(){
       <label><input type="checkbox" data-r="dofh" ${p.is_dofh ? "checked" : ""}> Director of Hockey</label>
       <label><input type="checkbox" data-r="finance" ${p.is_finance ? "checked" : ""}> Finance (approves expenses)</label>
       <label><input type="checkbox" data-r="books" ${p.is_bookkeeper ? "checked" : ""}> Bookkeeper</label>
+      <label><input type="checkbox" data-r="chair" ${p.is_chair ? "checked" : ""}> Chair (claims go to the Treasurer)</label>
+      <label><input type="checkbox" data-r="treasurer" ${p.is_treasurer ? "checked" : ""}> Treasurer (approves the Chair's claims)</label>
       <label><input type="checkbox" data-r="admin" ${p.is_admin ? "checked" : ""}> Admin</label>
       <label><input type="checkbox" data-r="firstxi" ${p.is_first_xi ? "checked" : ""}> 1st XI player (away-match mileage)</label>
       <div class="payby"><label><input type="checkbox" data-r="contract" ${p.contract_mileage ? "checked" : ""}> Mileage under contract:</label>
@@ -1022,8 +1026,10 @@ function viewPeople(){
     ${S.emailEdit === p.id ? `<div class="row" style="grid-column:1/-1"><input id="newEmail-${esc(p.id)}" type="email" placeholder="New email for ${esc(p.full_name || "this person")}" style="flex:1;min-width:200px"><button class="btn small" data-act="email-cancel">Cancel</button><button class="btn small primary" data-act="email-save" data-id="${esc(p.id)}">Save new email</button></div>` : ""}
   </div>`;
   const fin = ppl.filter(p => p.active && p.is_finance).length, doh = ppl.filter(p => p.active && p.is_dofh).length;
-  return `<div><h2>People</h2><p class="lede">Activate new accounts and give people their roles. Timesheets are approved by the Director of Hockey or the captain of the section; expense claims by finance. Nobody can approve their own claim. Set each coach's hourly rate for every timesheet heading they work, or tick "Sets own rates".</p></div>
+  const chairs = ppl.filter(p => p.active && p.is_chair), treas = ppl.filter(p => p.active && p.is_treasurer && !p.is_chair);
+  return `<div><h2>People</h2><p class="lede">Activate new accounts and give people their roles. Timesheets are approved by the Director of Hockey or the captain of the section; expense claims by finance. Every claim from the Chair is approved by the Treasurer. Nobody can approve their own claim. Set each coach's hourly rate for every timesheet heading they work, or tick "Sets own rates".</p></div>
     ${fin < 2 ? `<div class="notice warn">${fin ? "Only one finance approver is set. Add a second (e.g. the Chair) so finance's own expense claims can be approved." : "No finance approver is set yet, so no expense claim can be approved."}</div>` : ""}
+    ${chairs.length && !treas.length ? `<div class="notice warn">No Treasurer is set, so claims from the Chair can't be approved. Tick Treasurer for the right person.</div>` : ""}
     ${!doh ? `<div class="notice warn">No Director of Hockey is set. Timesheets can only be approved by section captains.</div>` : ""}
     <section class="panel" style="gap:0;padding-block:6px">${ppl.length ? ppl.map(row).join("") : `<p class="sub">Nobody has created an account yet.</p>`}</section>`;
 }
@@ -1031,7 +1037,7 @@ async function savePerson(id){
   const r = document.querySelector(`[data-person="${CSS.escape(id)}"]`), q = s => r.querySelector(s);
   const ar = {}; r.querySelectorAll("[data-actrate]").forEach(i => { const v = String(i.value).trim(); if (v !== "") ar[i.dataset.actrate] = String(r2(v)); });
   if (q('[data-r="contract"]').checked && !(num(q('[data-r="crate"]').value) > 0)){ toast("Enter the contract mileage rate in £ per mile"); return; }
-  const p = {active:q('[data-r="active"]').checked, is_dofh:q('[data-r="dofh"]').checked, is_finance:q('[data-r="finance"]').checked, is_bookkeeper:q('[data-r="books"]').checked, is_admin:q('[data-r="admin"]').checked,
+  const p = {active:q('[data-r="active"]').checked, is_dofh:q('[data-r="dofh"]').checked, is_finance:q('[data-r="finance"]').checked, is_bookkeeper:q('[data-r="books"]').checked, is_admin:q('[data-r="admin"]').checked, is_chair:q('[data-r="chair"]').checked, is_treasurer:q('[data-r="treasurer"]').checked,
     captain_sections:[...r.querySelectorAll('[data-r="cap"]:checked')].map(i => i.value),
     is_first_xi:q('[data-r="firstxi"]').checked, contract_mileage:q('[data-r="contract"]').checked,
     contract_mileage_rate:blank(q('[data-r="crate"]').value) ? null : num(q('[data-r="crate"]').value), contract_free_miles:blank(q('[data-r="cfree"]').value) ? 0 : num(q('[data-r="cfree"]').value), own_rates:(r.querySelector('[data-r="payby"]:checked') || {}).value === "own", activity_rates:ar};
@@ -1234,7 +1240,7 @@ document.addEventListener("click", async e => {
     case "edit-claim": { const c = claim(); if (!c) break;
       S.draft = c.type === "timesheet"
         ? {type:"timesheet", editingId:c.id, editingRef:c.ref, section:c.section || "", work_month:c.work_month, description:c.description || "", flag_note:c.flag_note || "", flag_ok:false, lines:(c.lines || []).map(l => ({date:l.date, activity_key:l.activity_key, session:l.session, hours:l.hours, rate:l.own_rate ? l.rate : undefined})), declare:false}
-        : {type:"expense", editingId:c.id, editingRef:c.ref, entity:c.entity, description:c.description || "", team:c.team || "", lines:(c.lines || []).map(l => isMile(l) ? {kind:"mileage", basis:l.basis || "coaching", date:l.date, from:l.from, to:l.to, purpose:l.purpose, miles:l.miles, ret:!!l.ret, players:l.players, rt_club:l.rt_club, rt_origin:l.rt_origin, chair_ok:!!l.chair_ok, chair_date:l.chair_date} : {kind:"item", date:l.date, item:l.item, supplier:l.supplier, amount:l.amount}), attachments:(c.attachments || []).slice(), declare:false};
+        : {type:"expense", editingId:c.id, editingRef:c.ref, entity:c.entity, description:c.description || "", team:c.team || "", lines:(c.lines || []).map(l => isMile(l) ? {kind:"mileage", basis:l.basis || "coaching", date:l.date, from:l.from, to:l.to, purpose:l.purpose, miles:l.basis === "first_xi" ? (l.round_trip != null ? l.round_trip : l.rt_club != null ? Math.max(num(l.rt_club), num(l.rt_origin)) : l.miles) : l.miles, ret:!!l.ret, players:l.players, chair_ok:!!l.chair_ok, chair_date:l.chair_date} : {kind:"item", date:l.date, item:l.item, supplier:l.supplier, amount:l.amount}), attachments:(c.attachments || []).slice(), declare:false};
       S.tab = "new"; S.lastSubmitted = null; render(); window.scrollTo(0,0); break; }
     case "delete-claim": S.confirmDelete = id; render(); break;
     case "delete-cancel": S.confirmDelete = null; render(); break;
