@@ -881,9 +881,12 @@ function payrollCoaches(){
   return Object.values(S.people).filter(p => p.active && (p.own_rates || Object.keys(p.activity_rates || {}).length || p.is_coach));
 }
 function payrollRun(M){
-  const closed = S.claims.some(c => isTs(c) && c.payroll_run === M);
-  const run = S.claims.filter(c => isTs(c) && (closed ? c.payroll_run === M : (c.status === "approved" && c.payroll_month <= M)));
-  const waiting = closed ? [] : S.claims.filter(c => isTs(c) && ["pending","returned"].includes(c.status) && c.payroll_month <= M);
+  // A payroll holds its own month's timesheets (including late ones that rolled into it),
+  // plus any from an earlier payroll that was already processed before they were approved.
+  const ran = new Set(S.claims.filter(c => isTs(c) && c.payroll_run).map(c => c.payroll_run)), closed = ran.has(M);
+  const mine = c => c.payroll_month === M || (c.payroll_month < M && ran.has(c.payroll_month));
+  const run = S.claims.filter(c => isTs(c) && (closed ? c.payroll_run === M : (c.status === "approved" && mine(c))));
+  const waiting = closed ? [] : S.claims.filter(c => isTs(c) && ["pending","returned"].includes(c.status) && mine(c));
   const ids = new Set(payrollCoaches().map(p => p.id)); run.forEach(c => ids.add(c.claimant));
   const H = 1 + holPct() / 100;
   const rows = [...ids].map(id => {
