@@ -63,7 +63,7 @@ const mileRate = () => S.settings.mileage_rate == null ? 0.30 : num(S.settings.m
 const freeMiles = () => S.settings.mileage_free_miles == null ? 50 : num(S.settings.mileage_free_miles);
 const isMile = l => l && l.kind === "mileage";
 /* The club's mileage policy: the reason for a journey decides how it's paid. */
-const BASIS = {coaching:"Coaching away from RHC", first_xi:"1st XI away match", chair:"Agreed in advance with the Chair", contract:"Under my contract"};
+const BASIS = {coaching:"Coaching away from RHC", first_xi:"First team game (away)", chair:"Agreed in advance with the Chair", contract:"Under my contract"};
 const paxNames = t => String(t || "").split(/[,;\n]|\s+and\s+|\s*&\s*/i).map(x => x.trim()).filter(Boolean);
 const paxText = l => l.passengers != null ? `${num(l.passengers)} passenger${num(l.passengers) === 1 ? "" : "s"}${l.passenger_names ? `: ${l.passenger_names}` : ""}` : `${num(l.players)} players`;
 const minPlayers = () => S.settings.first_xi_min_players == null ? 3 : num(S.settings.first_xi_min_players);
@@ -84,7 +84,7 @@ function mileCalc(l){
   if (b === "contract"){ const r = num(me.contract_mileage_rate), ch = Math.max(0, m - num(me.contract_free_miles)); return {m, ch, rate: r, amt: r2(ch * r)}; }
   const ch = Math.max(0, m - freeMiles()); return {m, ch, rate: mileRate(), amt: r2(ch * mileRate())};
 }
-const mileText = l => l.basis === "first_xi" ? `Mileage, 1st XI away match: ${l.purpose || ""} (${paxText(l)}; ${l.rt_club != null && l.round_trip == null ? `round trip ${num(l.rt_club)} mi from Club, ${num(l.rt_origin)} mi from start` : `full round trip ${num(l.round_trip != null ? l.round_trip : l.claimable_miles)} mi`})`
+const mileText = l => l.basis === "first_xi" ? `Mileage, first team away game: ${l.purpose || ""} (${paxText(l)}; ${l.rt_club != null && l.round_trip == null ? `round trip ${num(l.rt_club)} mi from Club, ${num(l.rt_origin)} mi from start` : `full round trip ${num(l.round_trip != null ? l.round_trip : l.claimable_miles)} mi`})`
   : `Mileage, ${({coaching:"coaching away from RHC", chair:"agreed in advance with the Chair", contract:"under contract"})[l.basis || "coaching"] || ""}: ${l.from || ""} to ${l.to || ""}${l.ret ? " and back" : ""}${l.purpose ? " – " + l.purpose : ""}${l.basis === "chair" && l.chair_date ? ` (agreed ${fmtDate(l.chair_date)})` : ""}`;
 const exLineText = l => isMile(l) ? `${mileText(l)}: ${num(l.claimable_miles)} mi at ${pence(l.rate)}` : l.item;
 const needsReceipt = d => d.lines.some(l => !isMile(l));
@@ -480,7 +480,7 @@ function journeyCard(l, i, d){
     <p class="sub" style="margin:0">${esc(basisRule(b))}</p>
     <div class="jgrid">
       ${f("date", "Date", `type="date" max="${today()}"`)}
-      ${b === "first_xi" ? `${f("purpose", "Away match", 'placeholder="e.g. Women\'s 1s v Bath"')}
+      ${b === "first_xi" ? `${f("purpose", "Away game", 'placeholder="e.g. Women\'s 1s v Bath"')}
         ${f("passengers", "Number of passengers", `${num_} max="8"`, "not counting you")}
         ${f("miles", "Round trip", num_, "miles there and back")}
         ${f("passenger_names", "Passenger names", 'placeholder="e.g. Amy Smith, Kate Jones"', "separate names with commas").replace("<label>", '<label style="grid-column:1/-1">')}`
@@ -543,7 +543,7 @@ function validate(d){
     d.lines.forEach(l => { if (!blank(l.date) && l.date > today()) errs.push(`${isMile(l) ? "Journey" : "Item"} dates can't be in the future.`); });
     d.lines.forEach(l => { if (isMile(l)){ const n = `Journey ${++nj}`, b = l.basis || "coaching"; if (blank(l.date)) errs.push(`${n}: add the date.`);
         if (!myBases().includes(b)) errs.push(`${n}: choose a reason for the journey.`);
-        if (b === "first_xi"){ if (blank(l.purpose)) errs.push(`${n}: say which away match.`); if (num(l.passengers) < minPlayers() - 1) errs.push(`${n}: 1st XI mileage needs at least ${minPlayers()} players in the car (you and ${minPlayers() - 1} passengers).`); else if (paxNames(l.passenger_names).length < num(l.passengers)) errs.push(`${n}: add the name of each passenger.`); if (num(l.miles) <= 0) errs.push(`${n}: add the round-trip distances.`); }
+        if (b === "first_xi"){ if (blank(l.purpose)) errs.push(`${n}: say which away game.`); if (num(l.passengers) < minPlayers() - 1) errs.push(`${n}: First team mileage needs at least ${minPlayers()} players in the car (you and ${minPlayers() - 1} passengers).`); else if (paxNames(l.passenger_names).length < num(l.passengers)) errs.push(`${n}: add the name of each passenger.`); if (num(l.miles) <= 0) errs.push(`${n}: add the round-trip distances.`); }
         else { if (blank(l.from) || blank(l.to)) errs.push(`${n}: add where you drove from and to.`); if (blank(l.purpose)) errs.push(`${n}: add the purpose.`); if (num(l.miles) <= 0) errs.push(`${n}: add the miles.`); }
         if (b === "chair"){ if (!l.chair_ok) errs.push(`${n}: tick to confirm the Chair agreed it in advance.`); if (blank(l.chair_date) || (!blank(l.date) && l.chair_date > l.date)) errs.push(`${n}: add the date the Chair agreed it, on or before the journey.`); } }
       else { const n = `Item ${++ni}`; if (blank(l.date)) errs.push(`${n}: add the date.`); if (blank(l.item)) errs.push(`${n}: say what was bought.`); if (num(l.amount) <= 0) errs.push(`${n}: add the amount.`); } });
@@ -1008,7 +1008,7 @@ function viewPeople(){
       <label><input type="checkbox" data-r="chair" ${p.is_chair ? "checked" : ""}> Chair (claims go to the Treasurer)</label>
       <label><input type="checkbox" data-r="treasurer" ${p.is_treasurer ? "checked" : ""}> Treasurer (approves the Chair's claims)</label>
       <label><input type="checkbox" data-r="admin" ${p.is_admin ? "checked" : ""}> Admin</label>
-      <label><input type="checkbox" data-r="firstxi" ${p.is_first_xi ? "checked" : ""}> 1st XI player (away-match mileage)</label>
+      <label><input type="checkbox" data-r="firstxi" ${p.is_first_xi ? "checked" : ""}> First team player (away-game mileage)</label>
       <div class="payby"><label><input type="checkbox" data-r="contract" ${p.contract_mileage ? "checked" : ""}> Mileage under contract:</label>
         <label>£ per mile <input type="number" step="0.01" min="0" data-r="crate" value="${p.contract_mileage_rate == null ? "" : esc(p.contract_mileage_rate)}" style="width:80px"></label>
         <label>free miles per journey <input type="number" step="1" min="0" data-r="cfree" value="${p.contract_free_miles == null ? "" : esc(p.contract_free_miles)}" style="width:70px"></label></div>
@@ -1062,7 +1062,7 @@ function viewSettings(){
     <label>Reminder emails to coaches <span class="hint">days of the month, e.g. 1, 5</span><input id="sRem" value="${esc(reminderDays().join(", "))}"></label>
     <label>Mileage rate (£ per mile)<input id="sRate" type="number" min="0" step="0.01" value="${esc(mileRate())}"></label>
     <label>Coaching mileage: free miles per journey <span class="hint">not claimable</span><input id="sFree" type="number" min="0" step="1" value="${esc(freeMiles())}"></label>
-    <label>1st XI mileage: minimum players in the car<input id="sMinPl" type="number" min="1" max="9" step="1" value="${esc(minPlayers())}"></label>
+    <label>First team mileage: minimum players in the car<input id="sMinPl" type="number" min="1" max="9" step="1" value="${esc(minPlayers())}"></label>
     <label>Daily hours limit <span class="hint">more than this in one day gets flagged</span><input id="sMaxDay" type="number" min="1" max="24" step="0.5" value="${esc(maxDay())}"></label>
     <label>Holiday pay % <span class="hint">included in the hourly rates</span><input id="sHol" type="number" min="0" step="0.01" value="${esc(holPct())}"></label>
     <label>Payroll budget code <span class="hint">shown on the payroll spreadsheet</span><input id="sCode" value="${esc(payCode())}"></label>
