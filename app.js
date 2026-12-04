@@ -17,7 +17,7 @@ const STATUS = {
   timesheet: {pending: ["Awaiting approval", "pending"], approved: ["Approved · ready for payroll", "approved"], processed: ["In payroll", "processed"], returned: ["Returned", "returned"], withdrawn: ["Withdrawn", "withdrawn"]},
   expense: {pending: ["Awaiting finance approval", "pending"], approved: ["With bookkeeper", "approved"], processed: ["Processed", "processed"], returned: ["Returned", "returned"], withdrawn: ["Withdrawn", "withdrawn"]}
 };
-const st = c => { const x = (STATUS[c.type] || STATUS.expense)[c.status] || ["", "pending"]; return {label: c.status === "pending" && chairClaim(c) ? "Awaiting Treasurer approval" : x[0], cls: x[1]}; };
+const st = c => { const x = (STATUS[c.type] || STATUS.expense)[c.status] || ["", "pending"]; return {label: c.status === "pending" && chairClaim(c) ? "Awaiting Treasurer approval" : c.status === "pending" && chairJourney(c) ? "Awaiting Chair approval" : x[0], cls: x[1]}; };
 const ACT_GROUPS = ["Junior coaching","Senior coaching","Programmes","Umpiring","Schools","Club duties"];
 
 const S = {sb:null,user:null,me:null,settings:{},claims:[],people:{},names:{},banks:{},myBank:null,viewAsCoach:false,
@@ -72,7 +72,7 @@ function myBases(){ const m = S.me || {}; return m.contract_mileage ? ["contract
 function basisRule(b){
   const m = S.me || {};
   if (b === "first_xi") return `Away matches only, with at least ${minPlayers()} players in the car (you and ${minPlayers() - 1} passengers); give the names of your passengers. ${pence(mileRate())} a mile for the full round trip; the ${freeMiles()}-mile rule doesn't apply.`;
-  if (b === "chair") return `Any other journey, only if the Chair agreed it before you drove. ${pence(mileRate())} for every mile.`;
+  if (b === "chair") return `Any other journey, only if the Chair agreed it before you drove. ${pence(mileRate())} for every mile. The Chair approves the claim.`;
   if (b === "contract") return `As set out in your contract: ${pence(m.contract_mileage_rate)} a mile${num(m.contract_free_miles) ? `; the first ${num(m.contract_free_miles)} miles of each journey aren't claimable` : ""}.`;
   return `Coaching you did away from Reading Hockey Club. ${pence(mileRate())} a mile; the first ${freeMiles()} miles of each journey aren't claimable (a return trip counts as one journey).`;
 }
@@ -121,11 +121,15 @@ const isBookkeeper = () => !coachView() && !!(S.me && S.me.is_bookkeeper);
 const isAdmin = () => !coachView() && !!(S.me && S.me.is_admin);
 const isTreasurer = () => !coachView() && !!(S.me && S.me.is_treasurer);
 const chairClaim = c => !!(S.people[c.claimant] && S.people[c.claimant].is_chair);
-const isApproverAny = () => myCaptain().length > 0 || isDoH() || isFinance() || isTreasurer();
+const isChair = () => !coachView() && !!(S.me && S.me.is_chair);
+// An expense claim with a journey agreed in advance with the Chair is approved by the Chair (unless the Chair made it).
+const chairJourney = c => c.type === "expense" && !chairClaim(c) && (c.lines || []).some(l => isMile(l) && l.basis === "chair");
+const isApproverAny = () => myCaptain().length > 0 || isDoH() || isFinance() || isTreasurer() || isChair();
 const canPayroll = () => isBookkeeper() || isDoH() || isAdmin();
 function canApprove(c){
   if (c.status !== "pending" || c.claimant === S.me.id) return false;
   if (chairClaim(c)) return isTreasurer(); // the Chair's claims are approved by the Treasurer only
+  if (chairJourney(c)) return isChair(); // mileage agreed with the Chair is approved by the Chair
   return c.type === "timesheet" ? (isDoH() || myCaptain().includes(c.section)) : isFinance();
 }
 const canReturn = canApprove;
@@ -602,7 +606,7 @@ function stepsHtml(c){
     [`Payroll · ${monthShort(c.payroll_month)}`, c.status === "processed", c.status === "processed" ? "Processed in the " + monthName(c.payroll_run || c.payroll_month) + " payroll" : (c.status === "approved" ? "Waiting for the payroll run" : "")]
   ] : [
     ["Submitted", true, fmtDate(c.submitted_at)],
-    [chairClaim(c) ? "Approved · Treasurer" : "Approved · finance", !!c.first_approver, done(c.first_approver, c.first_approved_at)],
+    [chairClaim(c) ? "Approved · Treasurer" : chairJourney(c) ? "Approved · Chair" : "Approved · finance", !!c.first_approver, done(c.first_approver, c.first_approved_at)],
     ["Processed", c.status === "processed", c.status === "processed" ? fmtDate(c.processed_at) : (c.status === "approved" ? "With bookkeeper" : "")]
   ];
   const next = c.status === "returned" ? -1 : steps.findIndex(x => !x[1]);
@@ -675,7 +679,7 @@ function viewApprove(){
   const list = toApprove(), ts = list.filter(c => c.type === "timesheet"), ex = list.filter(c => c.type === "expense");
   const decided = S.claims.filter(c => c.first_approver === S.me.id || c.returned_by === S.me.id).slice(0, 15);
   const caps = myCaptain().map(sectionLabel).filter(Boolean);
-  const role = [isDoH() ? "As Director of Hockey you approve timesheets for every section." : caps.length ? `You approve timesheets for ${caps.join(", ")}.` : "", isFinance() ? "As finance you approve expense claims and choose the budget line for each item." : "", isTreasurer() ? "As Treasurer you approve every claim from the Chair." : ""].filter(Boolean).join(" ");
+  const role = [isDoH() ? "As Director of Hockey you approve timesheets for every section." : caps.length ? `You approve timesheets for ${caps.join(", ")}.` : "", isFinance() ? "As finance you approve expense claims and choose the budget line for each item." : "", isTreasurer() ? "As Treasurer you approve every claim from the Chair." : "", isChair() ? "As Chair you approve expense claims with mileage agreed in advance with you." : ""].filter(Boolean).join(" ");
   const ownWaiting = S.claims.filter(c => c.claimant === S.me.id && c.status === "pending").length;
   const canTs = isDoH() || myCaptain().length > 0, views = [["todo", `Waiting for me (${list.length})`]].concat(canTs ? [["ts", "All timesheets"]] : [], isFinance() ? [["ex", "All expense claims"]] : []);
   if (!views.some(v => v[0] === S.apView)) S.apView = "todo";
@@ -1033,8 +1037,9 @@ function viewPeople(){
   </div>`;
   const fin = ppl.filter(p => p.active && p.is_finance).length, doh = ppl.filter(p => p.active && p.is_dofh).length;
   const chairs = ppl.filter(p => p.active && p.is_chair), treas = ppl.filter(p => p.active && p.is_treasurer && !p.is_chair);
-  return `<div><h2>People</h2><p class="lede">Activate new accounts and give people their roles. Timesheets are approved by the Director of Hockey or the captain of the section; expense claims by finance. Every claim from the Chair is approved by the Treasurer. Nobody can approve their own claim. Set each coach's hourly rate for every timesheet heading they work, or tick "Sets own rates".</p></div>
+  return `<div><h2>People</h2><p class="lede">Activate new accounts and give people their roles. Timesheets are approved by the Director of Hockey or the captain of the section; expense claims by finance. Every claim from the Chair is approved by the Treasurer, and mileage agreed in advance with the Chair is approved by the Chair. Nobody can approve their own claim. Set each coach's hourly rate for every timesheet heading they work, or tick "Sets own rates".</p></div>
     ${fin < 2 ? `<div class="notice warn">${fin ? "Only one finance approver is set. Add a second (e.g. the Chair) so finance's own expense claims can be approved." : "No finance approver is set yet, so no expense claim can be approved."}</div>` : ""}
+    ${!chairs.length ? `<div class="notice warn">No Chair is set, so mileage agreed in advance with the Chair can't be approved. Tick Chair for the right person.</div>` : ""}
     ${chairs.length && !treas.length ? `<div class="notice warn">No Treasurer is set, so claims from the Chair can't be approved. Tick Treasurer for the right person.</div>` : ""}
     ${!doh ? `<div class="notice warn">No Director of Hockey is set. Timesheets can only be approved by section captains.</div>` : ""}
     <section class="panel" style="gap:0;padding-block:6px">${ppl.length ? ppl.map(row).join("") : `<p class="sub">Nobody has created an account yet.</p>`}</section>`;
