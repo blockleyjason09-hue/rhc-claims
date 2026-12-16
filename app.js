@@ -202,6 +202,7 @@ function tabsList(){
   if (isBookkeeper() || isAdmin()) t.push({id:"expenses",l:"Expenses",n:readyToProcess().length});
   if (canPayroll()) t.push({id:"payroll",l:"Payroll"});
   if (isAdmin()){ t.push({id:"people",l:"People",n:pendingPeople().length}); t.push({id:"settings",l:"Settings"}); }
+  else if (isDoH()) t.push({id:"people",l:"People",n:pendingPeople().length});
   return t;
 }
 function renderHeader(){
@@ -690,7 +691,7 @@ function viewApprove(){
   if (ts.length) h += `<h3>Timesheets (${ts.length})</h3><div class="claims">${ts.map(c => claimCard(c, decideBox(c), true)).join("")}</div>`;
   if (ex.length) h += `<h3>Expense claims (${ex.length})</h3><div class="claims">${ex.map(c => claimCard(c, decideBox(c), true)).join("")}</div>`;
   if (ownWaiting) h += `<p class="sub">You have ${ownWaiting} claim${ownWaiting > 1 ? "s" : ""} of your own waiting. Someone else has to approve ${ownWaiting > 1 ? "them" : "it"}.</p>`;
-  if (decided.length) h += `<div><h3 style="margin:12px 0 8px">Recently decided by you</h3><div class="tablebox"><table><thead><tr><th>Ref</th><th>Who</th><th>What</th><th>Your decision</th><th>Now</th><th class="num">Value</th></tr></thead><tbody>${decided.map(c => {
+  if (decided.length) h += `<div><h3 style="margin:12px 0 8px">Recently decided by you</h3>${myCaptain().length || isDoH() ? `<p class="sub" style="margin:0 0 8px">To correct an approved timesheet before its payroll is processed, find it under All timesheets and click Reopen.</p>` : ""}<div class="tablebox"><table><thead><tr><th>Ref</th><th>Who</th><th>What</th><th>Your decision</th><th>Now</th><th class="num">Value</th></tr></thead><tbody>${decided.map(c => {
     const s = st(c);
     return `<tr><td>${esc(c.ref)}</td><td>${esc(personName(c.claimant))}</td><td>${c.type === "timesheet" ? "Timesheet" : "Expense · " + esc(c.entity)}</td><td>${c.returned_by === S.me.id ? "Returned " + fmtDate(c.returned_at) : "Approved " + fmtDate(c.first_approved_at)}</td><td><span class="pill ${s.cls}">${esc(s.label)}</span></td><td class="num">${gbp(c.total)}</td></tr>`;
   }).join("")}</tbody></table></div></div>`;
@@ -726,7 +727,7 @@ function viewApproveAll(kind){
   if (!list.length) return h + `<div class="empty">No ${ts ? "timesheets" : "expense claims"} match.</div>`;
   const tot = list.reduce((t, c) => t + num(c.total), 0), hrs = list.reduce((t, c) => t + num(c.hours), 0);
   h += `<div class="totals" style="justify-content:flex-start"><div style="align-items:flex-start"><small>${ts ? "Timesheets" : "Claims"}</small><strong>${list.length}</strong></div>${ts ? `<div style="align-items:flex-start"><small>Hours</small><strong>${fmtH(hrs)}</strong></div>` : ""}<div style="align-items:flex-start"><small>Total</small><strong>${gbp(tot)}</strong></div></div>`;
-  return h + `<div class="claims">${list.map(c => claimCard(c, canApprove(c) ? decideBox(c) : "", false)).join("")}</div>`;
+  return h + `<div class="claims">${list.map(c => claimCard(c, canApprove(c) ? decideBox(c) : canReopen(c) ? reopenBox(c) : "", false)).join("")}</div>`;
 }
 function onApField(e){
   const t = e.target; if (!t.dataset || !t.dataset.apK) return false;
@@ -734,6 +735,18 @@ function onApField(e){
   if (t.dataset.apK === "q"){ if (e.type !== "input") return true; const pos = t.selectionStart; render(); const n = $("#ap-q"); if (n){ n.focus(); try { n.setSelectionRange(pos, pos); } catch (x) {} } }
   else if (e.type === "change") render();
   return true;
+}
+/* An approved timesheet not yet in a processed payroll can be reopened by those who could approve it. */
+function canReopen(c){
+  if (c.type !== "timesheet" || c.status !== "approved" || c.payroll_run || c.claimant === S.me.id) return false;
+  return chairClaim(c) ? isTreasurer() : (isDoH() || myCaptain().includes(c.section));
+}
+function reopenBox(c){
+  const id = esc(c.id);
+  if (S.decideOpen !== "reopen:" + c.id) return `<div class="decide"><div class="row"><button class="btn" data-act="reopen" data-id="${id}">Reopen to correct it</button><span class="sub">For a wrong rate or session, until the ${esc(monthName(c.payroll_month))} payroll is processed.</span></div></div>`;
+  return `<div class="decide"><p class="sub" style="margin:0">It goes back to waiting for approval in the ${esc(monthName(c.payroll_month))} payroll. Correct the rates in Approvals, then approve it again. ${esc(personName(c.claimant))} is emailed your reason.</p>
+    <label>Why are you reopening it?<textarea id="reopenNote-${id}" placeholder="e.g. The camp sessions should be at £18 an hour, not £15."></textarea></label>
+    <div class="row end"><button class="btn" data-act="reject-cancel">Cancel</button><button class="btn primary" data-act="reopen-yes" data-id="${id}">Reopen timesheet</button></div></div>`;
 }
 function decideBox(c){
   if (S.decideOpen === c.id) return `<div class="decide"><label>Reason for returning <span class="hint">The claimant sees this and can fix and resubmit.</span><textarea id="rejNote-${esc(c.id)}"></textarea></label><div class="row end"><button class="btn" data-act="reject-cancel">Cancel</button><button class="btn danger" data-act="reject-yes" data-id="${esc(c.id)}">Return</button></div></div>`;
@@ -1000,7 +1013,41 @@ async function generatePayroll(){
 }
 
 /* ---------- admin: people ---------- */
+/* The Director of Hockey (when not an admin) can activate accounts and set timesheet rates. */
+function viewPeopleDoH(){
+  const ppl = Object.values(S.people).sort((a,b) => (a.active - b.active) || (a.full_name || "").localeCompare(b.full_name || ""));
+  const roles = p => [p.is_admin && "Admin", p.is_finance && "Finance", p.is_bookkeeper && "Bookkeeper", p.is_chair && "Chair", p.is_treasurer && "Treasurer", p.is_dofh && "Director of Hockey", (p.captain_sections || []).length && "Captain"].filter(Boolean);
+  const row = p => { const self = p.id === S.me.id, official = ["is_admin","is_finance","is_bookkeeper","is_chair","is_treasurer"].some(k => p[k]);
+    const nRates = Object.keys(p.activity_rates || {}).length;
+    return `<div class="personrow" data-person="${esc(p.id)}">
+    <div><strong>${esc(p.full_name || "(no name)")}</strong>${p.active ? "" : ` <span class="pill pending">New</span>`}<div class="sub">${esc(p.email)}</div><div class="sub">${esc(p.club_role)}</div>${roles(p).length ? `<div class="sub">${esc(roles(p).join(" · "))}</div>` : ""}</div>
+    ${self ? `<div class="checks"><p class="sub" style="margin:0">Your own account and rates are changed by the club admin.</p></div><div></div>` : `<div class="checks">
+      <label><input type="checkbox" data-r="active" ${p.active ? "checked" : ""} ${p.active && official ? "disabled" : ""}> Active${p.active && official ? ` <span class="sub">(only the admin can deactivate someone with a club role)</span>` : ""}</label>
+      <div class="payby"><span>Timesheet rates</span>
+        <label><input type="radio" name="payby-${esc(p.id)}" data-r="payby" value="heading" ${p.own_rates ? "" : "checked"}> Rates by timesheet heading</label>
+        <label><input type="radio" name="payby-${esc(p.id)}" data-r="payby" value="own" ${p.own_rates ? "checked" : ""}> Sets own rates</label>
+      </div>
+      <details class="actrates" ${p.own_rates ? "hidden" : ""} data-r="heading-rates"><summary>Rates by timesheet heading${nRates ? ` (${nRates} set)` : " (none set)"}</summary>
+        <p class="sub" style="margin:6px 0">Hourly rates including holiday pay. They can only claim under headings that have a rate.</p>
+        <div class="actgrid">${acts().map(a => `<label>${esc(a.label)}<input type="number" step="0.01" min="0" inputmode="decimal" data-actrate="${esc(a.key)}" value="${p.activity_rates && p.activity_rates[a.key] != null ? esc(p.activity_rates[a.key]) : ""}" placeholder="no rate"></label>`).join("")}</div>
+      </details>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px;align-items:stretch"><button class="btn small primary" data-act="save-coach" data-id="${esc(p.id)}">Save</button></div>`}
+  </div>`; };
+  return `<div><h2>People</h2><p class="lede">As Director of Hockey you can activate new accounts and set coaches' hourly rates. New rates apply to timesheets submitted from now on. To fix a rate on a timesheet that's already approved, reopen it from Approvals. Roles are set by the club admin.</p></div>
+    <section class="panel" style="gap:0;padding-block:6px">${ppl.length ? ppl.map(row).join("") : `<p class="sub">Nobody has created an account yet.</p>`}</section>`;
+}
+async function saveCoach(id){
+  const r = document.querySelector(`[data-person="${CSS.escape(id)}"]`), q = s => r.querySelector(s);
+  const ar = {}; r.querySelectorAll("[data-actrate]").forEach(i => { const v = String(i.value).trim(); if (v !== "") ar[i.dataset.actrate] = String(r2(v)); });
+  const own = (r.querySelector('[data-r="payby"]:checked') || {}).value === "own";
+  if (!own && Object.values(ar).some(v => !(num(v) > 0 && num(v) <= 500))){ toast("Rates must be between £0.01 and £500 an hour"); return; }
+  const {error} = await S.sb.rpc("doh_update_coach", {p_user:id, p:{active:q('[data-r="active"]').checked, own_rates:own, activity_rates:ar}});
+  if (error){ toast(errText(error)); return; }
+  toast("Saved " + (S.people[id] && S.people[id].full_name || "")); await loadAll(false);
+}
 function viewPeople(){
+  if (!isAdmin()) return viewPeopleDoH();
   const ppl = Object.values(S.people).sort((a,b) => (a.active - b.active) || (a.full_name || "").localeCompare(b.full_name || ""));
   const row = p => `<div class="personrow" data-person="${esc(p.id)}">
     <div><strong>${esc(p.full_name || "(no name)")}</strong>${p.active ? "" : ` <span class="pill pending">New</span>`}<div class="sub">${esc(p.email)}</div><div class="sub">${esc(p.club_role)}</div></div>
@@ -1277,12 +1324,17 @@ document.addEventListener("click", async e => {
     case "processed": { b.disabled = true; const inp = $("#payRef-" + CSS.escape(id)); rpc("mark_processed", {p_claim_id:id, p_payment_ref: inp ? inp.value.trim() : ""}, "Marked as processed. The claimant has been emailed."); break; }
     case "ex": S.exFilter = b.dataset.f; render(); break;
     case "apview": S.apView = b.dataset.v; render(); break;
+    case "reopen": S.decideOpen = "reopen:" + id; render(); { const t = $("#reopenNote-" + CSS.escape(id)); if (t) t.focus(); } break;
+    case "reopen-yes": { const t = $("#reopenNote-" + CSS.escape(id)), note = t ? t.value.trim() : "";
+      if (!note){ toast("Say why you're reopening it"); break; }
+      S.decideOpen = null; S.apView = "todo"; rpc("reopen_claim", {p_claim_id:id, p_reason:note}, "Reopened. It's back in Waiting for me so you can correct it."); break; }
     case "export-ex": exportExpenses(); break;
     case "gen-payroll": b.disabled = true; b.textContent = "Generating…"; try { await generatePayroll(); } catch (err) { toast("The spreadsheet couldn't be made: " + errText(err)); } b.disabled = false; b.textContent = "Generate payroll (Excel)"; break;
     case "run-confirm": S.confirmRun = true; render(); break;
     case "run-cancel": S.confirmRun = false; render(); break;
     case "run-yes": S.confirmRun = false; rpc("process_payroll", {p_month: S.payMonth}, `${monthName(S.payMonth)} payroll marked as processed`); break;
     case "save-person": savePerson(id); break;
+    case "save-coach": saveCoach(id); break;
     case "sec-add": secDraft().push({key: "", label: ""}); render(); break;
     case "sec-del": secDraft().splice(+b.dataset.i, 1); render(); break;
     case "sec-save": { const used = new Set(), list = [];
