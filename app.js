@@ -900,6 +900,11 @@ const isTs = c => c.type === "timesheet";
 function payrollCoaches(){
   return Object.values(S.people).filter(p => p.active && (p.own_rates || Object.keys(p.activity_rates || {}).length || p.is_coach));
 }
+/* Which payroll a heading is paid through: GARC (Hungry Hut and schools coaching) or RHC (everything else).
+   Set per heading in Settings; headings saved before that default by name. */
+const PAY_PARTS = [["all", "Combined"], ["RHC", "RHC Hockey"], ["GARC", "GARC"]];
+const actPay = a => !a ? "RHC" : (a.payroll === "GARC" || a.payroll === "RHC") ? a.payroll : (a.key === "hungry_hut" || a.group === "Schools") ? "GARC" : "RHC";
+const linePay = l => actPay(actByKey(l.activity_key) || {key: l.activity_key, group: l.group});
 function payrollRun(M){
   // A payroll holds its own month's timesheets (including late ones that rolled into it),
   // plus any from an earlier payroll that was already processed before they were approved.
@@ -909,19 +914,30 @@ function payrollRun(M){
   const waiting = closed ? [] : S.claims.filter(c => isTs(c) && ["pending","returned"].includes(c.status) && mine(c));
   const ids = new Set(payrollCoaches().map(p => p.id)); run.forEach(c => ids.add(c.claimant));
   const H = 1 + holPct() / 100;
-  const rows = [...ids].map(id => {
-    const mine = run.filter(c => c.claimant === id), byHead = {}; let hours = 0, total = 0; const comments = [];
-    for (const c of mine) for (const l of c.lines || []){ byHead[l.activity_key] = r2((byHead[l.activity_key] || 0) + num(l.amount)); hours += num(l.hours); total += num(l.amount); }
+  // Average rate, gross and holiday pay are worked out separately for each payroll; the combined row is their sum.
+  const calc = (claims, part) => { const byHead = {}, notes = new Set(); let hours = 0, total = 0;
+    for (const c of claims) for (const l of c.lines || []) if (part === "all" || linePay(l) === part){ byHead[l.activity_key] = r2((byHead[l.activity_key] || 0) + num(l.amount)); hours += num(l.hours); total += num(l.amount); if (l.session) notes.add(l.session); }
     total = r2(total); hours = r2(hours);
-    const avg = hours ? r2(total / H / hours) : null, gross = hours ? r2(avg * hours) : 0, hol = r2(total - gross);
+    const avg = hours ? r2(total / H / hours) : null, gross = hours ? r2(avg * hours) : 0;
+    return {hours, total, avg, gross, hol: r2(total - gross), byHead, sessions: [...notes], claims: claims.filter(c => (c.lines || []).some(l => part === "all" || linePay(l) === part))}; };
+  const rows = [...ids].map(id => {
+    const claims = run.filter(c => c.claimant === id), rhc = calc(claims, "RHC"), garc = calc(claims, "GARC"), all = calc(claims, "all");
+    const hours = r2(rhc.hours + garc.hours), total = r2(rhc.total + garc.total), gross = r2(rhc.gross + garc.gross);
+    const comments = [];
     if (!hours) comments.push(`No ${monthShort(M)} hours`);
-    const late = [...new Set(mine.filter(c => c.payroll_month !== c.work_month || c.work_month !== M).map(c => monthShort(c.work_month)))];
+    const late = [...new Set(claims.filter(c => c.payroll_month !== c.work_month || c.work_month !== M).map(c => monthShort(c.work_month)))];
     if (late.length) comments.push(`Includes late ${late.join(", ")} timesheet${late.length > 1 ? "s" : ""}`);
-    const sessionNotes = [...new Set(mine.flatMap(c => (c.lines || []).map(l => l.session)).filter(Boolean))];
-    return {id, name: personName(id), approver: [...new Set(mine.map(c => personName(c.first_approver)))].join(", "), hours, avg, gross, hol, total, byHead, comment: comments.join("; "), sessions: sessionNotes, claims: mine};
+    const approver = cs => [...new Set(cs.map(c => personName(c.first_approver)))].join(", ");
+    const part = (x, cs) => Object.assign({}, x, {approver: approver(x.claims), comment: comments.filter(t => !/^No /.test(t)).join("; ")});
+    return {id, name: personName(id), approver: approver(claims), hours, avg: hours ? r2(gross / hours) : null, gross, hol: r2(total - gross), total, byHead: all.byHead,
+      comment: comments.join("; "), sessions: all.sessions, claims, parts: {RHC: part(rhc), GARC: part(garc)}};
   }).sort((a, b) => a.name.localeCompare(b.name));
-  const processed = closed;
-  return {M, run, waiting, rows, processed, hours: r2(rows.reduce((t, r) => t + r.hours, 0)), gross: r2(rows.reduce((t, r) => t + r.gross, 0)), hol: r2(rows.reduce((t, r) => t + r.hol, 0)), total: r2(rows.reduce((t, r) => t + r.total, 0))};
+  const sum = (rs, k) => r2(rs.reduce((t, r) => t + r[k], 0));
+  // view(part): the rows and totals for one payroll ("all" = combined, everyone listed; RHC/GARC = only coaches with hours in it)
+  const view = part => { const rs = part === "all" ? rows : rows.filter(r => r.parts[part].hours).map(r => Object.assign({id: r.id, name: r.name}, r.parts[part]));
+    return {part, rows: rs, hours: sum(rs, "hours"), gross: sum(rs, "gross"), hol: sum(rs, "hol"), total: sum(rs, "total"), rhc: part === "all" ? sum(rows.map(r => r.parts.RHC), "total") : 0, garc: part === "all" ? sum(rows.map(r => r.parts.GARC), "total") : 0}; };
+  const V = view("all");
+  return {M, run, waiting, rows, processed: closed, view, hours: V.hours, gross: V.gross, hol: V.hol, total: V.total};
 }
 function payrollMonths(){
   const set = new Set([addMonth(thisMonth(), -1), thisMonth()]);
@@ -934,20 +950,24 @@ function defaultPayMonth(){
 }
 function viewPayroll(){
   if (!S.payMonth) S.payMonth = defaultPayMonth();
-  const R = payrollRun(S.payMonth), M = S.payMonth, withHours = R.rows.filter(r => r.hours);
+  const R = payrollRun(S.payMonth), M = S.payMonth, part = S.payPart || "all", V = R.view(part), withHours = V.rows.filter(r => r.hours), split = part === "all";
   let h = `<div><h2>Payroll</h2><p class="lede">Payroll runs from the 1st to the last day of each month, and coaches are asked for timesheets by the ${ordinal(askDay())} of the next month (reminders go out on the ${reminderDays().map(ordinal).join(" and ")}). Anything submitted up to the ${ordinal(dueDay())} still goes into that month's payroll. Choose a month to collate every approved session into one record per coach, with their average hourly rate and the ${holPct()}% holiday pay worked out from the total.</p></div>
     <section class="panel" style="padding:14px"><div class="row">
       <label style="flex:1;min-width:200px">Payroll month<select data-act-change="pay-month" id="payMonth">${payrollMonths().map(m => `<option value="${m}" ${m === M ? "selected" : ""}>${monthName(m)}${S.claims.some(c => isTs(c) && c.payroll_run === m) ? " · processed" : ""}</option>`).join("")}</select></label>
-      <button class="btn primary" data-act="gen-payroll">Generate payroll (Excel)</button>
+      <button class="btn primary" data-act="gen-payroll" data-v="book">Generate payroll (Excel)</button>
     </div>
-    <p class="sub" style="margin:0">Covers sessions from 1 to ${lastDay(M)} ${monthName(M)} (due ${fmtDate(askDate(M))}, final cut-off ${fmtDate(dueDate(M))}), plus any late timesheets that have rolled into this run.</p></section>`;
+    <div class="row"><span class="sub">Or one payroll as its own spreadsheet:</span>${[["all", "Combined"], ["RHC", "RHC Hockey"], ["GARC", "GARC"]].map(([k, l]) => `<button class="btn small" data-act="gen-payroll" data-v="${k}">${l}</button>`).join("")}</div>
+    <p class="sub" style="margin:0">Covers sessions from 1 to ${lastDay(M)} ${monthName(M)} (due ${fmtDate(askDate(M))}, final cut-off ${fmtDate(dueDate(M))}), plus any late timesheets that have rolled into this run. Generate payroll gives one spreadsheet with all three payrolls (combined, RHC Hockey and GARC, which is Hungry Hut and schools coaching) plus every session; or download any one of them as a separate spreadsheet.</p></section>
+    <div class="seg" role="group" aria-label="Payroll">${PAY_PARTS.map(([k, l]) => `<button data-act="pay-part" data-v="${k}" aria-pressed="${part === k}">${esc(l)}</button>`).join("")}</div>`;
   if (R.waiting.length) h += `<div class="notice warn"><strong>${R.waiting.length} timesheet${R.waiting.length > 1 ? "s" : ""} for this payroll ${R.waiting.length > 1 ? "aren't" : "isn't"} approved yet:</strong> ${R.waiting.map(c => `${esc(c.ref)} (${esc(personName(c.claimant))}, ${esc(st(c).label.toLowerCase())})`).join(", ")}. ${R.waiting.length > 1 ? "They" : "It"} won't be included unless approved before you generate. If approved later, ${R.waiting.length > 1 ? "they roll" : "it rolls"} into the next payroll.</div>`;
   const fl = R.run.filter(c => (c.flags || []).length);
   if (fl.length) h += `<details class="notice warn"><summary style="color:inherit">${fl.length} timesheet${fl.length > 1 ? "s" : ""} in this payroll ${fl.length > 1 ? "were" : "was"} flagged as a possible double claim or long day, and approved anyway</summary><ul style="margin:6px 0 0;padding-left:1.2em">${fl.map(c => `<li><strong>${esc(c.ref)}</strong> ${esc(personName(c.claimant))}, approved by ${esc(personName(c.first_approver))}: ${c.flags.map(f => esc(f.text)).join(" ")}${c.flag_note ? ` <em>“${esc(c.flag_note)}”</em>` : ""}</li>`).join("")}</ul></details>`;
-  h += `<div class="totals" style="justify-content:flex-start"><div style="align-items:flex-start"><small>Coaches with hours</small><strong>${withHours.length}</strong></div><div style="align-items:flex-start"><small>Hours</small><strong>${fmtH(R.hours)}</strong></div><div style="align-items:flex-start"><small>Gross</small><strong>${gbp(R.gross)}</strong></div><div style="align-items:flex-start"><small>Holiday pay</small><strong>${gbp(R.hol)}</strong></div><div style="align-items:flex-start"><small>Pay incl. holiday pay</small><strong>${gbp(R.total)}</strong></div></div>`;
-  h += `<div class="tablebox"><table class="payroll"><thead><tr><th>Name</th><th>Approver</th><th class="num">Total hours</th><th class="num">Av rate/hr</th><th class="num">Total gross pay</th><th class="num">Hol pay</th><th class="num">Pay incl hol pay</th><th>Comments</th></tr></thead><tbody>
-    ${R.rows.map(r => `<tr class="${r.hours ? "" : "muted"}"><td>${esc(r.name)}${r.claims.length ? `<div class="sub tsrefs">${r.claims.length} timesheet${r.claims.length > 1 ? "s" : ""}: ${r.claims.map(c => c.ref).sort().map(x => `<span style="white-space:nowrap">${esc(x)}</span>`).join(", ")}</div>` : ""}</td><td>${esc(r.approver)}</td><td class="num">${r.hours ? esc(r.hours) : "0"}</td><td class="num">${r.avg == null ? "–" : r2(r.avg).toFixed(2)}</td><td class="num">${r.gross.toFixed(2)}</td><td class="num">${r.hol.toFixed(2)}</td><td class="num ${r.total ? "paycell" : ""}">${r.total.toFixed(2)}</td><td>${esc(r.comment)}</td></tr>`).join("")}
-    <tr class="tot"><td><strong>Totals</strong></td><td></td><td class="num"><strong>${esc(R.hours)}</strong></td><td></td><td class="num"><strong>${R.gross.toFixed(2)}</strong></td><td class="num"><strong>${R.hol.toFixed(2)}</strong></td><td class="num"><strong>${R.total.toFixed(2)}</strong></td><td></td></tr></tbody></table></div>`;
+  const T = (l, v) => `<div style="align-items:flex-start"><small>${l}</small><strong>${v}</strong></div>`;
+  h += `<div class="totals" style="justify-content:flex-start">${T("Coaches with hours", withHours.length)}${T("Hours", fmtH(V.hours))}${T("Gross", gbp(V.gross))}${T("Holiday pay", gbp(V.hol))}${T("Pay incl. holiday pay", gbp(V.total))}${split ? T("of which RHC Hockey", gbp(V.rhc)) + T("of which GARC", gbp(V.garc)) : ""}</div>`;
+  if (!split && !V.rows.length) h += `<div class="empty">No approved ${part === "GARC" ? "GARC (Hungry Hut or schools coaching)" : "RHC Hockey"} hours in this payroll.</div>`;
+  else h += `<div class="tablebox"><table class="payroll"><thead><tr><th>Name</th><th>Approver</th><th class="num">Total hours</th><th class="num">Av rate/hr</th><th class="num">Total gross pay</th><th class="num">Hol pay</th><th class="num">Pay incl hol pay</th>${split ? `<th class="num">RHC Hockey</th><th class="num">GARC</th>` : ""}<th>Comments</th></tr></thead><tbody>
+    ${V.rows.map(r => `<tr class="${r.hours ? "" : "muted"}"><td>${esc(r.name)}${r.claims.length ? `<div class="sub tsrefs">${r.claims.length} timesheet${r.claims.length > 1 ? "s" : ""}: ${r.claims.map(c => c.ref).sort().map(x => `<span style="white-space:nowrap">${esc(x)}</span>`).join(", ")}</div>` : ""}</td><td>${esc(r.approver)}</td><td class="num">${r.hours ? esc(r.hours) : "0"}</td><td class="num">${r.avg == null ? "–" : r2(r.avg).toFixed(2)}</td><td class="num">${r.gross.toFixed(2)}</td><td class="num">${r.hol.toFixed(2)}</td><td class="num ${r.total ? "paycell" : ""}">${r.total.toFixed(2)}</td>${split ? `<td class="num">${r.parts.RHC.total.toFixed(2)}</td><td class="num">${r.parts.GARC.total.toFixed(2)}</td>` : ""}<td>${esc(r.comment)}</td></tr>`).join("")}
+    <tr class="tot"><td><strong>Totals</strong></td><td></td><td class="num"><strong>${esc(V.hours)}</strong></td><td></td><td class="num"><strong>${V.gross.toFixed(2)}</strong></td><td class="num"><strong>${V.hol.toFixed(2)}</strong></td><td class="num"><strong>${V.total.toFixed(2)}</strong></td>${split ? `<td class="num"><strong>${V.rhc.toFixed(2)}</strong></td><td class="num"><strong>${V.garc.toFixed(2)}</strong></td>` : ""}<td></td></tr></tbody></table></div>`;
   if (R.processed) h += `<div class="notice ok">The ${esc(monthName(M))} payroll was marked as processed${(c => c ? ` by ${esc(personName(c.processed_by))} on ${fmtDate(c.processed_at)}` : "")(R.run[0])}. Its ${R.run.length} timesheets show as processed to the coaches.</div>`;
   else if (R.run.length && !isBookkeeper()) h += `<p class="sub" style="text-align:right">Only the bookkeeper (${esc(bookkeeperNames())}) can mark this payroll as processed.</p>`;
   else if (R.run.length && isBookkeeper()) h += S.confirmRun
@@ -955,61 +975,84 @@ function viewPayroll(){
     : `<div class="row end"><button class="btn" data-act="run-confirm">Mark ${esc(monthName(M))} payroll as processed</button></div>`;
   return h;
 }
-async function generatePayroll(){
+/* which: "book" = one spreadsheet with all three payrolls; "all", "RHC" or "GARC" = that payroll on its own (with its sessions). */
+async function generatePayroll(which){
+  which = which || "book";
   const R = payrollRun(S.payMonth), M = S.payMonth;
   let ExcelJS; try { ExcelJS = await loadLib("exceljs"); } catch (e) { toast("The spreadsheet maker didn't load. Check your connection and try again."); return; }
-  const heads = acts(), wb = new ExcelJS.Workbook(); wb.creator = CLUB;
-  const ws = wb.addWorksheet(`Payroll ${monthShort(M).slice(0, 3)} ${M.slice(0, 4)}`, {views: [{state: "frozen", xSplit: 1, ySplit: 6}]});
+  const wb = new ExcelJS.Workbook(); wb.creator = CLUB;
+  const mon = `${monthShort(M).slice(0, 3)} ${M.slice(0, 4)}`;
+  // Combined first (each coach's RHC and GARC pay side by side), then each payroll on its own.
+  if (which === "book" || which === "all") payrollSheet(wb, R, R.view("all"), `Combined ${mon}`, "Coaching: combined", acts());
+  if (which === "book" || which === "RHC") payrollSheet(wb, R, R.view("RHC"), `RHC Hockey ${mon}`, "Coaching (Hockey): RHC", acts().filter(a => actPay(a) === "RHC"));
+  if (which === "book" || which === "GARC") payrollSheet(wb, R, R.view("GARC"), `GARC ${mon}`, "GARC: Hungry Hut and schools", acts().filter(a => actPay(a) === "GARC"));
+  const s2 = wb.addWorksheet("Sessions", {views: [{state: "frozen", ySplit: 1}]});
+  s2.addRow(["Name", "Ref", "Date", "Payroll", "Timesheet heading", "Comment", "Hours", "Rate £/hr", "Amount £", "Month worked", "Late", "Submitted", "Approved by", "Approved on", "Section"]).font = {bold: true};
+  for (const c of R.run.slice().sort((a, b) => personName(a.claimant).localeCompare(personName(b.claimant)) || String(a.ref).localeCompare(String(b.ref))))
+    for (const l of (c.lines || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date)))) if (which === "book" || which === "all" || linePay(l) === which)
+      s2.addRow([personName(c.claimant), c.ref, l.date, linePay(l) === "GARC" ? "GARC" : "RHC Hockey", actLabel(l), l.session, num(l.hours), num(l.rate), num(l.amount), monthName(c.work_month), c.late ? "Yes" : "", isoDay(c.submitted_at), personName(c.first_approver), isoDay(c.first_approved_at), c.section_label || sectionLabel(c.section)]);
+  [24, 10, 11, 11, 30, 34, 7, 9, 10, 14, 6, 11, 18, 11, 22].forEach((w, i) => s2.getColumn(i + 1).width = w);
+  s2.getColumn(8).numFmt = "0.00"; s2.getColumn(9).numFmt = "0.00";
+  s2.autoFilter = {from: {row: 1, column: 1}, to: {row: 1, column: 15}};
+  const buf = await wb.xlsx.writeBuffer();
+  const fname = {book: "RHC and GARC payrolls", all: "Combined payroll", RHC: "RHC Hockey payroll", GARC: "GARC payroll"}[which];
+  await saveFile(`${fname} ${monthName(M)}.xlsx`, new Blob([buf], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+}
+/* One payroll sheet in the club's layout. The combined sheet adds RHC Hockey and GARC pay columns;
+   its gross is the sum of the two payrolls' gross, so the three sheets always agree to the penny. */
+function payrollSheet(wb, R, V, sheetName, title, heads){
+  const M = R.M, split = V.part === "all", X = split ? 2 : 0;
+  const ws = wb.addWorksheet(sheetName, {views: [{state: "frozen", xSplit: 1, ySplit: 6}]});
   const col = n => { let s = ""; n++; while (n){ const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
-  const H0 = 9, HL = H0 + heads.length - 1, CC = HL + 1, first = 7, last = first + R.rows.length - 1, totRow = last + 1;
+  const CM = 8 + X, AN = 9 + X;                        // 1-based: Comments, Analysis
+  const H0 = AN, HL = H0 + heads.length - 1, CC = HL + 1; // 0-based index of the first and last heading columns, then the session comment
+  const first = 7, last = first + V.rows.length - 1, totRow = last + 1;
   const yellow = {type: "pattern", pattern: "solid", fgColor: {argb: "FFFFFF00"}}, green = {type: "pattern", pattern: "solid", fgColor: {argb: "FF92D050"}}, grey = {type: "pattern", pattern: "solid", fgColor: {argb: "FFF2F2F2"}};
   const thin = {style: "thin", color: {argb: "FF999999"}};
-  ws.getCell("A1").value = "Coaching (Hockey)"; ws.getCell("A1").font = {bold: true};
+  ws.getCell("A1").value = title; ws.getCell("A1").font = {bold: true};
   ws.getCell("B1").value = `Payroll: ${monthName(M)} (1–${lastDay(M)} ${monthShort(M)})`; ws.getCell("B1").font = {bold: true, size: 12};
   ws.getCell("A4").value = "Code " + payCode();
   ws.getCell("C2").value = "Holiday pay"; ws.getCell("D2").value = holPct() / 100; ws.getCell("D2").numFmt = "0.00%";
-  ws.getCell("B3").value = `Generated ${new Date().toLocaleString("en-GB")} · ${R.run.length} approved timesheets`; ws.getCell("B3").font = {italic: true, size: 9, color: {argb: "FF666666"}};
+  ws.getCell("B3").value = `Generated ${new Date().toLocaleString("en-GB")} · ${V.rows.reduce((t, r) => t + r.claims.length, 0)} approved timesheets${split ? " · average rate, gross and holiday pay worked out separately for RHC Hockey and GARC, then added together" : ""}`;
+  ws.getCell("B3").font = {italic: true, size: 9, color: {argb: "FF666666"}};
   for (let r = 1; r <= 4; r++) ws.getCell("A" + r).fill = yellow;
-  const hdr = ["", "", "Total Hours", "Av rate/hr", "Total Gross Pay", "Hol pay", "Pay incl Hol Pay", "Comments", "Analysis"];
-  hdr.forEach((t, i) => { if (t){ const c = ws.getCell(4, i + 1); c.value = t; c.font = {bold: true}; c.alignment = {wrapText: true, vertical: "bottom", horizontal: i === 7 ? "center" : "center"}; } });
+  const hdr = ["", "", "Total Hours", "Av rate/hr", "Total Gross Pay", "Hol pay", "Pay incl Hol Pay"].concat(split ? ["RHC Hockey", "GARC"] : [], ["Comments", "Analysis"]);
+  hdr.forEach((t, i) => { if (t){ const c = ws.getCell(4, i + 1); c.value = t; c.font = {bold: true}; c.alignment = {wrapText: true, vertical: "bottom", horizontal: "center"}; } });
   heads.forEach((a, i) => { const c = ws.getCell(4, H0 + 1 + i); c.value = a.label; c.alignment = {wrapText: true, vertical: "middle", horizontal: "center"}; c.border = {left: thin, right: thin, top: thin}; c.font = {size: 9}; });
   ws.getCell(4, CC + 1).value = "Comment - activity, e.g. age group training, home or away match"; ws.getCell(4, CC + 1).alignment = {wrapText: true, vertical: "middle"}; ws.getCell(4, CC + 1).font = {size: 9};
   ws.getRow(4).height = 64;
-  ws.getCell(5, 8).value = "TOTALS"; ws.getCell(5, 8).font = {bold: true}; ws.getCell(5, 8).alignment = {horizontal: "right"};
-  for (let k = H0 - 1; k <= HL; k++){ const L = col(k), c = ws.getCell(5, k + 1); const v = k === H0 - 1 ? R.total : r2(R.rows.reduce((t, r) => t + (r.byHead[heads[k - H0].key] || 0), 0)); c.value = R.rows.length ? {formula: `SUM(${L}${first}:${L}${last})`, result: v} : 0; c.numFmt = "#,##0.00"; c.font = {bold: true}; c.border = {top: thin, bottom: thin}; }
-  ["Name", "Approver", "", "", "£", "", "£", "", ""].forEach((t, i) => { const c = ws.getCell(6, i + 1); c.value = t; c.font = {bold: true}; c.fill = grey; c.border = {bottom: thin}; });
+  ws.getCell(5, CM).value = "TOTALS"; ws.getCell(5, CM).font = {bold: true}; ws.getCell(5, CM).alignment = {horizontal: "right"};
+  for (let k = H0 - 1; k <= HL; k++){ const L = col(k), c = ws.getCell(5, k + 1); const v = k === H0 - 1 ? V.total : r2(V.rows.reduce((t, r) => t + (r.byHead[heads[k - H0].key] || 0), 0)); c.value = V.rows.length ? {formula: `SUM(${L}${first}:${L}${last})`, result: v} : 0; c.numFmt = "#,##0.00"; c.font = {bold: true}; c.border = {top: thin, bottom: thin}; }
+  ["Name", "Approver", "", "", "£", "", "£"].concat(split ? ["£", "£"] : [], ["", ""]).forEach((t, i) => { const c = ws.getCell(6, i + 1); c.value = t; c.font = {bold: true}; c.fill = grey; c.border = {bottom: thin}; });
   for (let k = H0; k <= CC; k++){ ws.getCell(6, k + 1).fill = grey; ws.getCell(6, k + 1).border = {bottom: thin}; }
-  R.rows.forEach((r, i) => {
-    const n = first + i, row = ws.getRow(n), ana = `I${n}`;
+  V.rows.forEach((r, i) => {
+    const n = first + i, row = ws.getRow(n);
     row.getCell(1).value = r.name; row.getCell(2).value = r.approver;
     row.getCell(3).value = r.hours;
-    row.getCell(4).value = {formula: `IF(C${n}=0,"",ROUND(G${n}/(1+$D$2)/C${n},2))`, result: r.avg == null ? "" : r.avg};
-    row.getCell(5).value = {formula: `IF(C${n}=0,0,ROUND(C${n}*D${n},2))`, result: r.gross};
+    if (split){
+      row.getCell(4).value = {formula: `IF(C${n}=0,"",ROUND(E${n}/C${n},2))`, result: r.avg == null ? "" : r.avg};
+      row.getCell(5).value = r.gross;
+      row.getCell(8).value = r.parts.RHC.total; row.getCell(9).value = r.parts.GARC.total;
+    } else {
+      row.getCell(4).value = {formula: `IF(C${n}=0,"",ROUND(G${n}/(1+$D$2)/C${n},2))`, result: r.avg == null ? "" : r.avg};
+      row.getCell(5).value = {formula: `IF(C${n}=0,0,ROUND(C${n}*D${n},2))`, result: r.gross};
+    }
     row.getCell(6).value = {formula: `G${n}-E${n}`, result: r.hol};
-    row.getCell(7).value = {formula: ana, result: r.total};
-    row.getCell(8).value = r.comment;
-    row.getCell(9).value = {formula: `SUM(${col(H0)}${n}:${col(HL)}${n})`, result: r.total};
+    row.getCell(7).value = {formula: `${col(AN - 1)}${n}`, result: r.total};
+    row.getCell(CM).value = r.comment;
+    row.getCell(AN).value = heads.length ? {formula: `SUM(${col(H0)}${n}:${col(HL)}${n})`, result: r.total} : r.total;
     heads.forEach((a, j) => { const v = r.byHead[a.key]; if (v) row.getCell(H0 + 1 + j).value = v; });
     row.getCell(CC + 1).value = r.sessions.slice(0, 6).join("; ") + (r.sessions.length > 6 ? "; …" : "");
-    [4, 5, 6, 7, 9].forEach(k => row.getCell(k).numFmt = "#,##0.00");
+    [4, 5, 6, 7, AN].concat(split ? [8, 9] : []).forEach(k => row.getCell(k).numFmt = "#,##0.00");
     for (let k = H0 + 1; k <= HL + 1; k++){ row.getCell(k).numFmt = '"£"#,##0.00;-"£"#,##0.00;""'; row.getCell(k).border = {left: thin, right: thin}; }
     if (r.total > 0) row.getCell(7).fill = green;
   });
   const tr = ws.getRow(totRow);
-  [[3, R.hours], [5, R.gross], [6, R.hol], [7, R.total], [9, R.total]].forEach(([k, v]) => { const L = col(k - 1); tr.getCell(k).value = R.rows.length ? {formula: `SUM(${L}${first}:${L}${last})`, result: v} : 0; tr.getCell(k).font = {bold: true}; tr.getCell(k).numFmt = k === 3 ? "General" : "#,##0.00"; tr.getCell(k).border = {top: {style: "double"}}; });
+  [[3, V.hours], [5, V.gross], [6, V.hol], [7, V.total], [AN, V.total]].concat(split ? [[8, V.rhc], [9, V.garc]] : []).forEach(([k, v]) => { const L = col(k - 1); tr.getCell(k).value = V.rows.length ? {formula: `SUM(${L}${first}:${L}${last})`, result: v} : 0; tr.getCell(k).font = {bold: true}; tr.getCell(k).numFmt = k === 3 ? "General" : "#,##0.00"; tr.getCell(k).border = {top: {style: "double"}}; });
   ws.autoFilter = {from: {row: 6, column: 1}, to: {row: Math.max(6, last), column: 2}};
-  ws.getColumn(1).width = 24; ws.getColumn(2).width = 18; ws.getColumn(3).width = 9; ws.getColumn(4).width = 9; ws.getColumn(5).width = 11; ws.getColumn(6).width = 9; ws.getColumn(7).width = 11; ws.getColumn(8).width = 34; ws.getColumn(9).width = 11;
+  [24, 18, 9, 9, 11, 9, 11].concat(split ? [11, 11] : [], [34, 11]).forEach((w, i) => ws.getColumn(i + 1).width = w);
   for (let k = H0 + 1; k <= HL + 1; k++) ws.getColumn(k).width = 10.5; ws.getColumn(CC + 1).width = 50;
-  const s2 = wb.addWorksheet("Sessions", {views: [{state: "frozen", ySplit: 1}]});
-  s2.addRow(["Name", "Ref", "Date", "Timesheet heading", "Comment", "Hours", "Rate £/hr", "Amount £", "Month worked", "Late", "Submitted", "Approved by", "Approved on", "Section"]).font = {bold: true};
-  for (const c of R.run.slice().sort((a, b) => personName(a.claimant).localeCompare(personName(b.claimant)) || String(a.ref).localeCompare(String(b.ref))))
-    for (const l of (c.lines || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date))))
-      s2.addRow([personName(c.claimant), c.ref, l.date, actLabel(l), l.session, num(l.hours), num(l.rate), num(l.amount), monthName(c.work_month), c.late ? "Yes" : "", isoDay(c.submitted_at), personName(c.first_approver), isoDay(c.first_approved_at), c.section_label || sectionLabel(c.section)]);
-  [24, 10, 11, 30, 34, 7, 9, 10, 14, 6, 11, 18, 11, 22].forEach((w, i) => s2.getColumn(i + 1).width = w);
-  s2.getColumn(7).numFmt = "0.00"; s2.getColumn(8).numFmt = "0.00";
-  s2.autoFilter = {from: {row: 1, column: 1}, to: {row: 1, column: 14}};
-  const buf = await wb.xlsx.writeBuffer();
-  await saveFile(`RHC payroll ${monthName(M)}.xlsx`, new Blob([buf], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+  if (!V.rows.length) ws.getCell(first, 1).value = "No approved hours in this payroll.";
 }
 
 /* ---------- admin: people ---------- */
@@ -1129,9 +1172,9 @@ function viewSettings(){
     <div class="row" style="justify-content:space-between"><button class="btn small" data-act="sec-add">+ Add section</button><button class="btn primary" data-act="sec-save">Save sections</button></div>
   </section>
   <section class="panel" id="actEditor">
-    <div><h3>Timesheet headings</h3><p class="sub" style="margin:4px 0 0">The headings coaches claim hours under. They become the columns of the payroll spreadsheet, in this order. Each person's rate for each heading is set in People.</p></div>
-    <div class="tablebox"><table class="lines"><thead><tr><th>Heading</th><th>Group</th><th></th></tr></thead><tbody>
-    ${actDraft().map((a, i) => `<tr><td><input data-act-i="${i}" data-act-k="label" value="${esc(a.label)}" aria-label="Heading name"></td><td><select data-act-i="${i}" data-act-k="group" aria-label="Group">${ACT_GROUPS.concat(ACT_GROUPS.includes(a.group) || !a.group ? [] : [a.group]).map(g => `<option ${g === a.group ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></td><td><button class="btn small danger" data-act="act-del" data-i="${i}" aria-label="Remove heading">✕</button></td></tr>`).join("")}
+    <div><h3>Timesheet headings</h3><p class="sub" style="margin:4px 0 0">The headings coaches claim hours under. They become the columns of the payroll spreadsheet, in this order. Payroll says which payroll the hours are paid through: GARC (Hungry Hut and schools coaching) or RHC Hockey (everything else). Each person's rate for each heading is set in People.</p></div>
+    <div class="tablebox"><table class="lines"><thead><tr><th>Heading</th><th>Group</th><th>Payroll</th><th></th></tr></thead><tbody>
+    ${actDraft().map((a, i) => `<tr><td><input data-act-i="${i}" data-act-k="label" value="${esc(a.label)}" aria-label="Heading name"></td><td><select data-act-i="${i}" data-act-k="group" aria-label="Group">${ACT_GROUPS.concat(ACT_GROUPS.includes(a.group) || !a.group ? [] : [a.group]).map(g => `<option ${g === a.group ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></td><td><select data-act-i="${i}" data-act-k="payroll" aria-label="Payroll">${[["RHC", "RHC Hockey"], ["GARC", "GARC"]].map(([k, l]) => `<option value="${k}" ${actPay(a) === k ? "selected" : ""}>${l}</option>`).join("")}</select></td><td><button class="btn small danger" data-act="act-del" data-i="${i}" aria-label="Remove heading">✕</button></td></tr>`).join("")}
     </tbody></table></div>
     <div class="row" style="justify-content:space-between"><button class="btn small" data-act="act-add">+ Add heading</button><button class="btn primary" data-act="act-save">Save headings</button></div>
   </section>
@@ -1329,9 +1372,10 @@ document.addEventListener("click", async e => {
       if (!note){ toast("Say why you're reopening it"); break; }
       S.decideOpen = null; S.apView = "todo"; rpc("reopen_claim", {p_claim_id:id, p_reason:note}, "Reopened. It's back in Waiting for me so you can correct it."); break; }
     case "export-ex": exportExpenses(); break;
-    case "gen-payroll": b.disabled = true; b.textContent = "Generating…"; try { await generatePayroll(); } catch (err) { toast("The spreadsheet couldn't be made: " + errText(err)); } b.disabled = false; b.textContent = "Generate payroll (Excel)"; break;
+    case "gen-payroll": { const label = b.textContent; b.disabled = true; b.textContent = "Generating…"; try { await generatePayroll(b.dataset.v); } catch (err) { toast("The spreadsheet couldn't be made: " + errText(err)); } b.disabled = false; b.textContent = label; break; }
     case "run-confirm": S.confirmRun = true; render(); break;
     case "run-cancel": S.confirmRun = false; render(); break;
+    case "pay-part": S.payPart = b.dataset.v; render(); break;
     case "run-yes": S.confirmRun = false; rpc("process_payroll", {p_month: S.payMonth}, `${monthName(S.payMonth)} payroll marked as processed`); break;
     case "save-person": savePerson(id); break;
     case "save-coach": saveCoach(id); break;
@@ -1344,7 +1388,7 @@ document.addEventListener("click", async e => {
     case "act-add": actDraft().push({key: "", label: "", group: "Programmes"}); render(); break;
     case "act-del": actDraft().splice(+b.dataset.i, 1); render(); break;
     case "act-save": { const used = new Set(), list = [];
-      for (const x of actDraft()){ const label = String(x.label || "").trim(); if (!label){ toast("Every heading needs a name"); return; } list.push({key: keyFrom({key: x.key, label}, used, "heading"), label, group: x.group || "Programmes", rate: null}); }
+      for (const x of actDraft()){ const label = String(x.label || "").trim(); if (!label){ toast("Every heading needs a name"); return; } list.push({key: keyFrom({key: x.key, label}, used, "heading"), label, group: x.group || "Programmes", payroll: actPay(x), rate: null}); }
       const {error} = await S.sb.rpc("admin_update_payroll_activities", {p_list: list}); if (error){ toast(errText(error)); break; }
       S.actDraft = null; toast("Headings saved"); await loadAll(false); render(); break; }
     case "bl-add": blDraft().push({key: "", code: "", label: "", areas: ["hockey"], rhc: true, garc: false}); render(); break;
